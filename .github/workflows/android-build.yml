@@ -3,9 +3,7 @@ name: Build BizManager Android APK
 on:
   workflow_dispatch:
   push:
-    branches: [ main, master ]
-  pull_request:
-    branches: [ main, master ]
+    branches: [ main ]
 
 permissions:
   contents: read
@@ -24,160 +22,112 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Ensure Linux test dependencies (SQLite for sqflite_common_ffi)
+      - name: Install Linux test dependencies (SQLite for sqflite_common_ffi)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libsqlite3-0 libsqlite3-dev
 
-      - name: Set up Java 17
+      - name: Set up Java 17 (Temurin)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK & command-line tools
+      - name: Set up Android SDK command-line tools
         uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools build-tools;36.0.0'
 
-      - name: Inspect and install Android SDK Platform 37
+      - name: Accept Android SDK licenses and install Platform 37.0
         id: sdk37
         shell: bash
         run: |
           set -euo pipefail
           SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
-          if [ -z "$SDK_DIR" ]; then
+          if [ -z "${SDK_DIR}" ]; then
             echo "ERROR: ANDROID_SDK_ROOT / ANDROID_HOME is not set."
             exit 1
           fi
-          echo "Using Android SDK directory: ${SDK_DIR}"
+          echo "Android SDK root: ${SDK_DIR}"
 
-          # Accept licenses cleanly without triggering SIGPIPE noise from `yes`.
-          set +o pipefail
-          printf 'y\n%.0s' {1..100} | sdkmanager --sdk_root="${SDK_DIR}" --licenses >/dev/null
-          set -o pipefail
+          # Accept licenses safely without SIGPIPE from `yes`.
+          (
+            set +o pipefail
+            printf 'y\n%.0s' {1..100} | sdkmanager --sdk_root="${SDK_DIR}" --licenses >/dev/null
+          )
 
-          # Check available API 37 platform packages across stable (channel 0) and canary/preview (channel 3).
-          echo "=== Available platforms;android-3* (channel 0) ==="
-          LIST_CH0="$(sdkmanager --sdk_root="${SDK_DIR}" --list --channel=0 2>/dev/null || true)"
-          echo "${LIST_CH0}" | grep -E 'platforms;android-3[0-9]' | head -n 40 || true
+          # Install exact official API 37 platform package required by AGP 9.1.1
+          # and flutter_local_notifications 23.2.0 (androidx.core:core:1.19.0).
+          sdkmanager --sdk_root="${SDK_DIR}" "platforms;android-37.0" "platform-tools" "build-tools;36.0.0"
 
-          echo "=== Available platforms;android-3* (channel 3) ==="
-          LIST_CH3="$(sdkmanager --sdk_root="${SDK_DIR}" --list --channel=3 2>/dev/null || true)"
-          echo "${LIST_CH3}" | grep -E 'platforms;android-3[0-9]' | head -n 40 || true
-
-          PKG=""
-          CHANNEL=""
-          for candidate in "platforms;android-37" "platforms;android-37.0"; do
-            ESC="${candidate//./\\.}"
-            if echo "${LIST_CH0}" | grep -qE "^[[:space:]]*${ESC}[[:space:]]"; then
-              PKG="${candidate}"
-              CHANNEL="0"
-              break
-            fi
-          done
-
-          if [ -z "${PKG}" ]; then
-            for candidate in "platforms;android-37" "platforms;android-37.0"; do
-              ESC="${candidate//./\\.}"
-              if echo "${LIST_CH3}" | grep -qE "^[[:space:]]*${ESC}[[:space:]]"; then
-                PKG="${candidate}"
-                CHANNEL="3"
-                break
-              fi
-            done
-          fi
-
-          if [ -z "${PKG}" ]; then
-            echo "ERROR: Neither 'platforms;android-37' nor 'platforms;android-37.0' is available in sdkmanager channels 0 or 3."
-            echo "Note: flutter_local_notifications 23.2.0 requires compileSdk = 37 (androidx.core:core:1.19.0)."
+          if [ ! -f "${SDK_DIR}/platforms/android-37.0/android.jar" ]; then
+            echo "ERROR: ${SDK_DIR}/platforms/android-37.0/android.jar was not found after installation."
             exit 1
           fi
-
-          echo "Installing ${PKG} from channel ${CHANNEL}..."
-          sdkmanager --sdk_root="${SDK_DIR}" --channel="${CHANNEL}" "${PKG}" "platform-tools" "build-tools;36.0.0"
-
-          # Ensure platforms/android-37 path resolves if installed under android-37.0.
-          if [ -d "${SDK_DIR}/platforms/android-37.0" ] && [ ! -e "${SDK_DIR}/platforms/android-37" ]; then
-            ln -s "${SDK_DIR}/platforms/android-37.0" "${SDK_DIR}/platforms/android-37"
-            echo "Linked android-37 -> android-37.0"
-          fi
-
-          if [ ! -e "${SDK_DIR}/platforms/android-37" ] && [ ! -e "${SDK_DIR}/platforms/android-37.0" ]; then
-            echo "ERROR: Installed platform directory for API 37 not found under ${SDK_DIR}/platforms/"
-            exit 1
-          fi
-
-          echo "SELECTED_SDK_PACKAGE=${PKG} (channel ${CHANNEL})" >> "$GITHUB_ENV"
-          echo "Installed platforms:"
+          echo "Verified Android SDK Platform 37.0 installed."
           ls -la "${SDK_DIR}/platforms/"
 
-      - name: Set up Flutter (3.47.0 stable)
+      - name: Set up Flutter 3.47.0 (stable)
         uses: subosito/flutter-action@v2
         with:
           channel: stable
           flutter-version: '3.47.0'
           cache: true
 
-      - name: Cache Gradle packages
+      - name: Cache Gradle dependencies
         uses: actions/cache@v4
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties', 'pubspec.lock') }}
           restore-keys: |
             gradle-${{ runner.os }}-
 
-      - name: Ensure Gradle wrapper is executable
-        run: |
-          if [ -f android/gradlew ]; then
-            chmod +x android/gradlew
-          else
-            echo "ERROR: android/gradlew is missing from the repository."
-            exit 1
-          fi
-
-      - name: Verify project Android versions and Gradle wrapper
+      - name: Verify Android Gradle wrapper and project versions
         id: versions
         env:
           GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx2g -Dorg.gradle.daemon=false"
         run: |
           set -euo pipefail
-          echo "=== settings.gradle.kts (AGP / Kotlin) ==="
+          if [ ! -f android/gradlew ]; then
+            echo "ERROR: android/gradlew is missing."
+            exit 1
+          fi
+          chmod +x android/gradlew
           grep -E 'com\.android\.application|org\.jetbrains\.kotlin\.android' android/settings.gradle.kts
-          echo "=== app/build.gradle.kts (SDK levels) ==="
           grep -E 'compileSdk|minSdk|targetSdk' android/app/build.gradle.kts
-          echo "=== gradle-wrapper.properties ==="
           grep -E 'distributionUrl' android/gradle/wrapper/gradle-wrapper.properties
-          echo "=== Gradle wrapper version ==="
           (cd android && ./gradlew --version)
 
       - name: Run flutter doctor -v
         run: flutter doctor -v
 
-      - name: Install Flutter dependencies
+      - name: Resolve Flutter dependencies
         run: flutter pub get
 
       - name: Run static analysis
         id: analyze
+        shell: bash
         run: |
-          set -o pipefail
+          set -euo pipefail
           flutter analyze --fatal-infos 2>&1 | tee analyze.log
 
       - name: Run automated tests
         id: test
+        shell: bash
         run: |
-          set -o pipefail
+          set -euo pipefail
           flutter test --reporter expanded 2>&1 | tee test.log
 
       - name: Build release APK
         id: build
+        shell: bash
         env:
-          # Override 8G local heap setting so standard Ubuntu CI runners do not OOM.
+          # Override 8G local heap in android/gradle.properties for Ubuntu CI runners.
           GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -Dorg.gradle.daemon=false"
         run: |
-          set -o pipefail
+          set -euo pipefail
           flutter build apk --release 2>&1 | tee build-apk.log
           APK_PATH="build/app/outputs/flutter-apk/app-release.apk"
           if [ ! -s "${APK_PATH}" ]; then
@@ -209,13 +159,14 @@ jobs:
 
       - name: Write workflow summary
         if: always()
+        shell: bash
         run: |
           {
             echo "## BizManager Android Build Summary"
             echo ""
             echo "| Step | Result |"
             echo "| --- | --- |"
-            echo "| Android SDK Platform 37 (${SELECTED_SDK_PACKAGE:-not resolved}) | ${{ steps.sdk37.outcome || 'skipped' }} |"
+            echo "| Android SDK Platform 37.0 | ${{ steps.sdk37.outcome || 'skipped' }} |"
             echo "| Version & Gradle wrapper check | ${{ steps.versions.outcome || 'skipped' }} |"
             echo "| \`flutter analyze\` | ${{ steps.analyze.outcome || 'skipped' }} |"
             echo "| \`flutter test\` | ${{ steps.test.outcome || 'skipped' }} |"
