@@ -1,0 +1,304 @@
+import 'package:flutter/foundation.dart';
+import '../../core/utils/formatters.dart';
+import '../../data/database/seed_accounts.dart';
+import '../../data/repositories/accounting_repository.dart';
+import '../../data/repositories/transaction_repository.dart';
+import '../../domain/models/accounting.dart';
+import '../../domain/models/expense.dart';
+import '../../domain/models/payment_record.dart';
+import '../../domain/models/purchase.dart';
+import '../../domain/models/return_record.dart';
+import '../../domain/models/sale.dart';
+
+class OperationsProvider extends ChangeNotifier {
+  OperationsProvider({
+    TransactionRepository? txRepo,
+    AccountingRepository? accRepo,
+  })  : _txRepo = txRepo ?? TransactionRepository(),
+        _accRepo = accRepo ?? AccountingRepository();
+
+  final TransactionRepository _txRepo;
+  final AccountingRepository _accRepo;
+
+  List<Sale> _sales = [];
+  List<Purchase> _purchases = [];
+  List<SalesReturn> _salesReturns = [];
+  List<PurchaseReturn> _purchaseReturns = [];
+  List<Expense> _expenses = [];
+  List<PaymentRecord> _payments = [];
+  List<Account> _accounts = [];
+
+  double _cashInHand = 0;
+  double _bankBalance = 0;
+  ProfitAndLossReport? _pnlToday;
+  ProfitAndLossReport? _pnlAll;
+  CashFlowSummary? _cashFlow;
+  bool _isLoading = false;
+
+  List<Sale> get sales => _sales;
+  List<Purchase> get purchases => _purchases;
+  List<SalesReturn> get salesReturns => _salesReturns;
+  List<PurchaseReturn> get purchaseReturns => _purchaseReturns;
+  List<Expense> get expenses => _expenses;
+  List<PaymentRecord> get payments => _payments;
+  List<Account> get accounts => _accounts;
+
+  double get cashInHand => _cashInHand;
+  double get bankBalance => _bankBalance;
+  ProfitAndLossReport? get pnlToday => _pnlToday;
+  ProfitAndLossReport? get pnlAll => _pnlAll;
+  CashFlowSummary? get cashFlow => _cashFlow;
+  bool get isLoading => _isLoading;
+
+  double get todaySales {
+    final start = AppFormatters.startOfDay(DateTime.now());
+    return _sales
+        .where((s) => !s.saleDate.isBefore(start))
+        .fold(0, (a, b) => a + b.totalAmount);
+  }
+
+  double get todayPurchases {
+    final start = AppFormatters.startOfDay(DateTime.now());
+    return _purchases
+        .where((p) => !p.purchaseDate.isBefore(start))
+        .fold(0, (a, b) => a + b.totalAmount);
+  }
+
+  double get todayExpenses {
+    final start = AppFormatters.startOfDay(DateTime.now());
+    return _expenses
+        .where((e) => !e.expenseDate.isBefore(start))
+        .fold(0, (a, b) => a + b.amount);
+  }
+
+  Future<void> loadAll(String businessId) async {
+    _isLoading = true;
+    notifyListeners();
+    try {
+      final now = DateTime.now();
+      final todayStart = AppFormatters.startOfDay(now);
+      final todayEnd = AppFormatters.endOfDay(now);
+
+      _sales = await _txRepo.getSales(businessId);
+      _purchases = await _txRepo.getPurchases(businessId);
+      _salesReturns = await _txRepo.getSalesReturns(businessId);
+      _purchaseReturns = await _txRepo.getPurchaseReturns(businessId);
+      _expenses = await _txRepo.getExpenses(businessId);
+      _payments = await _txRepo.getPayments(businessId);
+      _accounts = await _accRepo.getAccounts(businessId);
+      _cashInHand = await _accRepo.getAccountBalance(businessId, SeedAccounts.cash);
+      _bankBalance = await _accRepo.getAccountBalance(businessId, SeedAccounts.bank);
+      _pnlToday = await _accRepo.getProfitAndLoss(
+        businessId,
+        from: todayStart,
+        to: todayEnd,
+      );
+      _pnlAll = await _accRepo.getProfitAndLoss(businessId);
+      _cashFlow = await _accRepo.getCashFlowSummary(businessId);
+    } finally {
+      _isLoading = false;
+      notifyListeners();
+    }
+  }
+
+  Future<Sale> recordSale({
+    required String businessId,
+    String invoicePrefix = 'INV',
+    String? customerId,
+    String customerName = 'Walk-in Customer',
+    required DateTime saleDate,
+    required List<SaleLineDraft> items,
+    double discountAmount = 0,
+    double taxAmount = 0,
+    required double paidAmount,
+    required String paymentMethod,
+    String notes = '',
+    DateTime? dueDate,
+    String? idempotencyKey,
+  }) async {
+    final sale = await _txRepo.recordSale(
+      businessId: businessId,
+      invoicePrefix: invoicePrefix,
+      customerId: customerId,
+      customerName: customerName,
+      saleDate: saleDate,
+      items: items,
+      discountAmount: discountAmount,
+      taxAmount: taxAmount,
+      paidAmount: paidAmount,
+      paymentMethod: paymentMethod,
+      notes: notes,
+      dueDate: dueDate,
+      idempotencyKey: idempotencyKey,
+    );
+    await loadAll(businessId);
+    return sale;
+  }
+
+  Future<Purchase> recordPurchase({
+    required String businessId,
+    String? supplierId,
+    String supplierName = 'General Supplier',
+    String? customReference,
+    required DateTime purchaseDate,
+    required List<PurchaseLineDraft> items,
+    double discountAmount = 0,
+    double taxAmount = 0,
+    required double paidAmount,
+    required String paymentMethod,
+    String notes = '',
+    DateTime? dueDate,
+    String? idempotencyKey,
+  }) async {
+    final p = await _txRepo.recordPurchase(
+      businessId: businessId,
+      supplierId: supplierId,
+      supplierName: supplierName,
+      customReference: customReference,
+      purchaseDate: purchaseDate,
+      items: items,
+      discountAmount: discountAmount,
+      taxAmount: taxAmount,
+      paidAmount: paidAmount,
+      paymentMethod: paymentMethod,
+      notes: notes,
+      dueDate: dueDate,
+      idempotencyKey: idempotencyKey,
+    );
+    await loadAll(businessId);
+    return p;
+  }
+
+  Future<SalesReturn> recordSalesReturn({
+    required String businessId,
+    required Sale originalSale,
+    required List<SalesReturnLineDraft> items,
+    required String refundMethod,
+    String reason = '',
+  }) async {
+    final ret = await _txRepo.recordSalesReturn(
+      businessId: businessId,
+      originalSale: originalSale,
+      items: items,
+      refundMethod: refundMethod,
+      reason: reason,
+    );
+    await loadAll(businessId);
+    return ret;
+  }
+
+  Future<PurchaseReturn> recordPurchaseReturn({
+    required String businessId,
+    required Purchase originalPurchase,
+    required List<PurchaseReturnLineDraft> items,
+    required String refundMethod,
+    String reason = '',
+  }) async {
+    final ret = await _txRepo.recordPurchaseReturn(
+      businessId: businessId,
+      originalPurchase: originalPurchase,
+      items: items,
+      refundMethod: refundMethod,
+      reason: reason,
+    );
+    await loadAll(businessId);
+    return ret;
+  }
+
+  Future<Expense> recordExpense({
+    required String businessId,
+    required String category,
+    required double amount,
+    required DateTime expenseDate,
+    required String paymentMethod,
+    String description = '',
+  }) async {
+    final exp = await _txRepo.recordExpense(
+      businessId: businessId,
+      category: category,
+      amount: amount,
+      expenseDate: expenseDate,
+      paymentMethod: paymentMethod,
+      description: description,
+    );
+    await loadAll(businessId);
+    return exp;
+  }
+
+  Future<void> recordCashFlowEntry({
+    required String businessId,
+    required String type,
+    required double amount,
+    required DateTime date,
+    required String fromAccountCode,
+    required String toAccountCode,
+    required String cashFlowCategory,
+    String paymentMethod = 'cash',
+    String description = '',
+  }) async {
+    await _txRepo.recordCashFlowEntry(
+      businessId: businessId,
+      type: type,
+      amount: amount,
+      date: date,
+      fromAccountCode: fromAccountCode,
+      toAccountCode: toAccountCode,
+      cashFlowCategory: cashFlowCategory,
+      paymentMethod: paymentMethod,
+      description: description,
+    );
+    await loadAll(businessId);
+  }
+
+  Future<void> postManualJournalEntry({
+    required String businessId,
+    required DateTime entryDate,
+    required String description,
+    required String debitAccountCode,
+    required String creditAccountCode,
+    required double amount,
+  }) async {
+    await _accRepo.postManualJournalEntry(
+      businessId: businessId,
+      entryDate: entryDate,
+      description: description,
+      debitAccountCode: debitAccountCode,
+      creditAccountCode: creditAccountCode,
+      amount: amount,
+    );
+    await loadAll(businessId);
+  }
+
+  Future<List<LedgerEntry>> getGeneralLedger(
+    String businessId, {
+    String? accountCode,
+    DateTime? from,
+    DateTime? to,
+  }) =>
+      _accRepo.getGeneralLedger(
+        businessId,
+        accountCode: accountCode,
+        from: from,
+        to: to,
+      );
+
+  Future<List<TrialBalanceRow>> getTrialBalance(String businessId, {DateTime? upTo}) =>
+      _accRepo.getTrialBalance(businessId, upTo: upTo);
+
+  Future<ProfitAndLossReport> getProfitAndLoss(
+    String businessId, {
+    DateTime? from,
+    DateTime? to,
+  }) =>
+      _accRepo.getProfitAndLoss(businessId, from: from, to: to);
+
+  Future<BalanceSheetReport> getBalanceSheet(String businessId, {DateTime? asOf}) =>
+      _accRepo.getBalanceSheet(businessId, asOf: asOf);
+
+  Future<CashFlowSummary> getCashFlowSummary(
+    String businessId, {
+    DateTime? from,
+    DateTime? to,
+  }) =>
+      _accRepo.getCashFlowSummary(businessId, from: from, to: to);
+}
