@@ -53,7 +53,12 @@ jobs:
             gradle-${{ runner.os }}-
 
       - name: Ensure Gradle wrapper is executable
-        run: chmod +x android/gradlew
+        run: |
+          if [ -f android/gradlew ]; then
+            chmod +x android/gradlew
+          else
+            echo "Note: android/gradlew not present yet; Flutter will generate it during build."
+          fi
 
       - name: Accept Android SDK licenses
         run: yes | flutter doctor --android-licenses || true
