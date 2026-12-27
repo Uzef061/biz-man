@@ -35,6 +35,26 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Set up Android SDK & install Platform 37
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools build-tools;36.0.0'
+
+      - name: Install and verify Android SDK Platform 37
+        id: sdk37
+        run: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          echo "Using Android SDK directory: ${SDK_DIR}"
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager --install "platforms;android-37"
+          if [ ! -d "${SDK_DIR}/platforms/android-37" ]; then
+            echo "ERROR: Android SDK Platform 37 was not found at ${SDK_DIR}/platforms/android-37"
+            exit 1
+          fi
+          echo "Verified Android SDK Platform 37 is installed."
+          ls -la "${SDK_DIR}/platforms/"
+
       - name: Set up Flutter (3.47.0 stable)
         uses: subosito/flutter-action@v2
         with:
@@ -57,11 +77,24 @@ jobs:
           if [ -f android/gradlew ]; then
             chmod +x android/gradlew
           else
-            echo "Note: android/gradlew not present yet; Flutter will generate it during build."
+            echo "ERROR: android/gradlew is missing from the repository."
+            exit 1
           fi
 
-      - name: Accept Android SDK licenses
-        run: yes | flutter doctor --android-licenses || true
+      - name: Verify project Android versions and Gradle wrapper
+        id: versions
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx2g -Dorg.gradle.daemon=false"
+        run: |
+          set -euo pipefail
+          echo "=== Verifying settings.gradle.kts (AGP version) ==="
+          grep -E 'com\.android\.application' android/settings.gradle.kts
+          echo "=== Verifying app/build.gradle.kts (compileSdk) ==="
+          grep -E 'compileSdk' android/app/build.gradle.kts
+          echo "=== Verifying gradle-wrapper.properties ==="
+          grep -E 'distributionUrl' android/gradle/wrapper/gradle-wrapper.properties
+          echo "=== Verifying Gradle wrapper version ==="
+          (cd android && ./gradlew --version)
 
       - name: Print toolchain info
         run: |
@@ -121,6 +154,8 @@ jobs:
             echo ""
             echo "| Step | Result |"
             echo "| --- | --- |"
+            echo "| Android SDK Platform 37 | ${{ steps.sdk37.outcome || 'skipped' }} |"
+            echo "| Version & Gradle wrapper check | ${{ steps.versions.outcome || 'skipped' }} |"
             echo "| \`flutter analyze\` | ${{ steps.analyze.outcome || 'skipped' }} |"
             echo "| \`flutter test\` | ${{ steps.test.outcome || 'skipped' }} |"
             echo "| \`flutter build apk --release\` | ${{ steps.build.outcome || 'skipped' }} |"
