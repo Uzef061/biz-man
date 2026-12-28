@@ -7,7 +7,8 @@ class DatabaseHelper {
   DatabaseHelper._();
 
   static final DatabaseHelper instance = DatabaseHelper._();
-  static const int _dbVersion = 2;
+  static const int _dbVersion = 3;
+  static int get schemaVersion => _dbVersion;
   static const String _dbName = 'biz_manager.db';
 
   Database? _database;
@@ -44,13 +45,52 @@ class DatabaseHelper {
     int oldVersion,
     int newVersion,
   ) async {
-    if (oldVersion < 2) {
+    if (oldVersion < 2 && newVersion >= 2) {
       await _addColumnIfMissing(db, 'customers', 'notes', "TEXT NOT NULL DEFAULT ''");
       await _addColumnIfMissing(db, 'suppliers', 'notes', "TEXT NOT NULL DEFAULT ''");
       await _addColumnIfMissing(db, 'sales', 'store_credit_applied', 'REAL NOT NULL DEFAULT 0');
       await _addColumnIfMissing(db, 'expenses', 'is_voided', 'INTEGER NOT NULL DEFAULT 0');
       await _addColumnIfMissing(db, 'expenses', 'void_reason', "TEXT NOT NULL DEFAULT ''");
     }
+    if (oldVersion < 3 && newVersion >= 3) {
+      await _addColumnIfMissing(db, 'sync_queue', 'next_retry_at', 'TEXT');
+      await _createSyncV3Tables(db);
+    }
+  }
+
+  static Future<void> _createSyncV3Tables(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sync_state (
+        business_id TEXT PRIMARY KEY,
+        last_pull_cursor TEXT,
+        last_push_at TEXT,
+        last_backup_at TEXT,
+        last_backup_id TEXT,
+        device_id TEXT
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sync_conflicts (
+        id TEXT PRIMARY KEY,
+        business_id TEXT NOT NULL,
+        entity_type TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        is_financial INTEGER NOT NULL DEFAULT 0,
+        local_version INTEGER NOT NULL DEFAULT 1,
+        remote_version INTEGER NOT NULL DEFAULT 1,
+        local_updated_at TEXT NOT NULL,
+        remote_updated_at TEXT NOT NULL,
+        local_payload_json TEXT NOT NULL,
+        remote_payload_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        resolution TEXT,
+        created_at TEXT NOT NULL,
+        resolved_at TEXT
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_conflicts_biz_status ON sync_conflicts(business_id, status)',
+    );
   }
 
   static Future<void> _addColumnIfMissing(
@@ -537,10 +577,13 @@ class DatabaseHelper {
         status TEXT NOT NULL DEFAULT 'pending',
         retry_count INTEGER NOT NULL DEFAULT 0,
         last_error TEXT,
+        next_retry_at TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       )
     ''');
+
+    await _createSyncV3Tables(db);
 
     // Helpful indexes for fast offline lookups
     await db.execute('CREATE INDEX idx_products_biz ON products(business_id)');

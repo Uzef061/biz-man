@@ -87,6 +87,7 @@ class _MainShellState extends State<MainShell> with SingleTickerProviderStateMix
       sync.refresh(bizId),
     ]);
     await prod.syncScheduledReminders(bizId);
+    sync.startConnectivityMonitor(bizId);
     await prod.refreshSmartAlerts(
       businessId: bizId,
       lowStockProducts: inv.lowStockProducts,
@@ -104,6 +105,9 @@ class _MainShellState extends State<MainShell> with SingleTickerProviderStateMix
     final summary = await sync.syncNow(bizId);
     _syncRotateCtrl.stop();
     _syncRotateCtrl.reset();
+    if (summary.authExpired && mounted) {
+      context.read<AuthProvider>().markSessionExpired();
+    }
     await prod.addSyncNotification(
       businessId: bizId,
       success: summary.success,

@@ -4,9 +4,11 @@ import '../../../app.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../core/widgets/app_card.dart';
+import '../../../data/services/auth_service.dart';
 import '../../../data/services/export_service.dart';
 import '../../../data/services/preferences_service.dart';
 import '../../../domain/models/business_profile.dart';
+import '../../../domain/models/sync_conflict.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/business_provider.dart';
 import '../../providers/inventory_provider.dart';
@@ -124,6 +126,186 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
+  Future<void> _handleLinkGoogle(BuildContext context) async {
+    final auth = context.read<AuthProvider>();
+    final bizId = context.read<BusinessProvider>().businessId;
+    final sync = context.read<SyncProvider>();
+    final res = await auth.linkGoogleAccount();
+    if (!context.mounted) return;
+
+    if (res.hasConflict && res.conflict != null) {
+      final resolution = await showDialog<GuestLinkResolution>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => _LinkConflictDialog(conflict: res.conflict!),
+      );
+      if (resolution == null || !context.mounted) {
+        auth.clearLinkConflict();
+        return;
+      }
+      final resolved = await auth.resolveLinkConflict(resolution);
+      if (!context.mounted) return;
+      if (resolved.isSuccess && resolved.user != null) {
+        final bizProv = context.read<BusinessProvider>();
+        await bizProv.loadForUser(resolved.user!.id);
+        final activeBiz = bizProv.businessId;
+        if (activeBiz != null) await sync.refresh(activeBiz);
+      }
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            resolved.isSuccess
+                ? (resolution == GuestLinkResolution.mergeKeepBoth
+                    ? 'Accounts linked! Both business datasets were preserved.'
+                    : 'Switched to existing Google account. Guest data remains safe locally.')
+                : (resolved.error ?? 'Account linking cancelled.'),
+          ),
+        ),
+      );
+      return;
+    }
+
+    if (res.isSuccess && bizId != null) {
+      await sync.refresh(bizId);
+    }
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          res.isSuccess
+              ? 'Google account linked! All guest data preserved.'
+              : (res.error ?? 'Cancelled'),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _handleBackup(BuildContext context, BusinessProfile biz) async {
+    final sync = context.read<SyncProvider>();
+    final auth = context.read<AuthProvider>();
+    final ownerUid = auth.user?.firebaseUid ?? auth.user?.id ?? '';
+    final result = await sync.backupNow(biz.id, ownerUid: ownerUid);
+    if (!context.mounted) return;
+    if (result.authExpired) {
+      auth.markSessionExpired();
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(result.message)),
+    );
+  }
+
+  Future<void> _handleRestore(BuildContext context, BusinessProfile biz) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Restore Cloud Backup?'),
+        content: const Text(
+          'BizManager verifies backup integrity before modifying local records. '
+          'If local data is newer than the backup, you will be asked again before overwriting.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Check & Restore')),
+        ],
+      ),
+    );
+    if (confirmed != true || !context.mounted) return;
+
+    final sync = context.read<SyncProvider>();
+    final auth = context.read<AuthProvider>();
+    var result = await sync.restoreLatestBackup(biz.id);
+    if (!context.mounted) return;
+
+    if (result.needsConfirmation) {
+      final overwrite = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Local Data Is Newer'),
+          content: Text(result.message),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Keep Local')),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: AppColors.error),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Overwrite Local'),
+            ),
+          ],
+        ),
+      );
+      if (overwrite != true || !context.mounted) return;
+      result = await sync.restoreLatestBackup(
+        biz.id,
+        allowOverwriteNewerLocal: true,
+      );
+      if (!context.mounted) return;
+    }
+
+    if (result.authExpired) {
+      auth.markSessionExpired();
+    }
+    if (result.success) {
+      final inv = context.read<InventoryProvider>();
+      final parties = context.read<PartyProvider>();
+      final ops = context.read<OperationsProvider>();
+      await Future.wait([
+        inv.load(biz.id),
+        parties.load(biz.id),
+        ops.loadAll(biz.id),
+        sync.refresh(biz.id),
+      ]);
+    }
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(result.message)),
+    );
+  }
+
+  Future<void> _showConflictsDialog(BuildContext context, String businessId) async {
+    await showDialog<void>(
+      context: context,
+      builder: (_) => _SyncConflictsDialog(businessId: businessId),
+    );
+  }
+
+  String _syncStateLabel(SyncVisualState state) {
+    switch (state) {
+      case SyncVisualState.syncing:
+        return 'Syncing…';
+      case SyncVisualState.synced:
+        return 'Synced';
+      case SyncVisualState.pending:
+        return 'Pending';
+      case SyncVisualState.offline:
+        return 'Offline';
+      case SyncVisualState.conflict:
+        return 'Conflicts';
+      case SyncVisualState.authExpired:
+        return 'Auth Expired';
+      case SyncVisualState.failed:
+        return 'Failed';
+      case SyncVisualState.idle:
+        return 'Local';
+    }
+  }
+
+  Color _syncStateColor(SyncVisualState state) {
+    switch (state) {
+      case SyncVisualState.synced:
+        return AppColors.success;
+      case SyncVisualState.pending:
+      case SyncVisualState.syncing:
+        return AppColors.warning;
+      case SyncVisualState.conflict:
+      case SyncVisualState.authExpired:
+      case SyncVisualState.failed:
+        return AppColors.error;
+      case SyncVisualState.offline:
+      case SyncVisualState.idle:
+        return AppColors.info;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final auth = context.watch<AuthProvider>();
@@ -159,26 +341,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       : (auth.user?.email ?? 'Google Account Linked'),
                 ),
               ),
+              if (auth.sessionExpired || sync.authExpired) ...[
+                const SizedBox(height: 6),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: AppColors.error.withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: const Text(
+                    'Session expired. Your local data is completely safe — sign in again to resume cloud sync and backup.',
+                    style: TextStyle(fontSize: 12, color: AppColors.error),
+                  ),
+                ),
+              ],
               if (auth.isGuest) ...[
                 const SizedBox(height: 8),
                 SizedBox(
                   width: double.infinity,
                   child: OutlinedButton.icon(
-                    onPressed: auth.isBusy
-                        ? null
-                        : () async {
-                            final res = await auth.linkGoogleAccount();
-                            if (!context.mounted) return;
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text(
-                                  res.isSuccess
-                                      ? 'Google account linked! All guest data preserved.'
-                                      : (res.error ?? 'Cancelled'),
-                                ),
-                              ),
-                            );
-                          },
+                    onPressed: auth.isBusy ? null : () => _handleLinkGoogle(context),
                     icon: const Icon(Icons.link_rounded),
                     label: const Text('Connect Google Account (Preserves Data)'),
                   ),
@@ -222,7 +405,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
             children: [
               ListTile(
                 leading: const Icon(Icons.cloud_sync_outlined),
-                title: const Text('Cloud Sync API Endpoint'),
+                title: Row(
+                  children: [
+                    const Expanded(child: Text('Cloud Sync API Endpoint')),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: _syncStateColor(sync.visualState).withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Text(
+                        _syncStateLabel(sync.visualState),
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                          color: _syncStateColor(sync.visualState),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
                 subtitle: Text(
                   sync.baseUrl.isEmpty
                       ? 'Not configured (offline-first local mode)'
@@ -248,9 +450,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 leading: const Icon(Icons.sync_rounded),
                 title: Text('Pending Sync Queue: ${sync.pendingCount}'),
                 subtitle: Text(
-                  sync.lastSyncedAt != null
-                      ? 'Last synced: ${sync.lastSyncedAt}'
-                      : 'Changes are stored safely in SQLite',
+                  [
+                    if (sync.lastSyncedAt != null) 'Last synced: ${sync.lastSyncedAt}'
+                    else 'Changes are stored safely in SQLite',
+                    if (sync.lastMessage != null) sync.lastMessage!,
+                  ].join('\n'),
                 ),
                 trailing: TextButton(
                   onPressed: biz == null || sync.isSyncing
@@ -258,13 +462,84 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       : () async {
                           final summary = await sync.syncNow(biz.id);
                           if (!context.mounted) return;
+                          if (summary.authExpired) {
+                            auth.markSessionExpired();
+                          }
                           ScaffoldMessenger.of(context).showSnackBar(
                             SnackBar(content: Text(summary.message)),
                           );
                         },
-                  child: const Text('Sync Now'),
+                  child: sync.isSyncing
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Text('Sync Now'),
                 ),
               ),
+              if (sync.openConflictCount > 0 && biz != null) ...[
+                const Divider(),
+                ListTile(
+                  leading: const Icon(Icons.warning_amber_rounded, color: AppColors.error),
+                  title: Text('${sync.openConflictCount} Sync Conflict(s)'),
+                  subtitle: const Text('Tap to review and choose local or remote version'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => _showConflictsDialog(context, biz.id),
+                ),
+              ],
+              const Divider(),
+              ListTile(
+                leading: const Icon(Icons.backup_outlined),
+                title: const Text('Cloud Backup & Restore'),
+                subtitle: Text(
+                  [
+                    sync.lastBackupAt != null
+                        ? 'Last backup: ${sync.lastBackupAt}'
+                        : 'No cloud backup yet',
+                    if (sync.lastBackupMessage != null) sync.lastBackupMessage!,
+                  ].join('\n'),
+                ),
+              ),
+              if (biz != null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: sync.isBackingUp || sync.isRestoring
+                              ? null
+                              : () => _handleBackup(context, biz),
+                          icon: sync.isBackingUp
+                              ? const SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(strokeWidth: 2),
+                                )
+                              : const Icon(Icons.cloud_upload_outlined, size: 18),
+                          label: const Text('Backup Now'),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: sync.isBackingUp || sync.isRestoring
+                              ? null
+                              : () => _handleRestore(context, biz),
+                          icon: sync.isRestoring
+                              ? const SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(strokeWidth: 2),
+                                )
+                              : const Icon(Icons.cloud_download_outlined, size: 18),
+                          label: const Text('Restore'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               const Divider(),
               ListTile(
                 leading: const Icon(Icons.download_outlined),
@@ -710,6 +985,155 @@ class _EditSyncTokenDialogState extends State<_EditSyncTokenDialog> {
           child: _saving
               ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
               : const Text('Save'),
+        ),
+      ],
+    );
+  }
+}
+
+class _LinkConflictDialog extends StatelessWidget {
+  const _LinkConflictDialog({required this.conflict});
+  final GuestLinkConflict conflict;
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Account Already Has Data'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Both your guest profile and this Google account already have local business data. Choose how to proceed — nothing will be deleted or overwritten:',
+              style: TextStyle(fontSize: 12),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              'Guest data: ${conflict.guestBusinessNames.join(', ')}',
+              style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 12),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Google account: ${conflict.existingBusinessNames.join(', ')}',
+              style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 12),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        OutlinedButton(
+          onPressed: () =>
+              Navigator.pop(context, GuestLinkResolution.keepExistingOnly),
+          child: const Text('Keep Existing'),
+        ),
+        ElevatedButton(
+          onPressed: () =>
+              Navigator.pop(context, GuestLinkResolution.mergeKeepBoth),
+          child: const Text('Keep Both'),
+        ),
+      ],
+    );
+  }
+}
+
+class _SyncConflictsDialog extends StatefulWidget {
+  const _SyncConflictsDialog({required this.businessId});
+  final String businessId;
+
+  @override
+  State<_SyncConflictsDialog> createState() => _SyncConflictsDialogState();
+}
+
+class _SyncConflictsDialogState extends State<_SyncConflictsDialog> {
+  String? _busyId;
+
+  Future<void> _resolve(SyncConflict c, String resolution) async {
+    if (_busyId != null) return;
+    setState(() => _busyId = c.id);
+    try {
+      await context.read<SyncProvider>().resolveConflict(
+            businessId: widget.businessId,
+            conflictId: c.id,
+            resolution: resolution,
+          );
+      if (mounted && context.read<SyncProvider>().openConflicts.isEmpty) {
+        Navigator.pop(context);
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not resolve conflict: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busyId = null);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final conflicts = context.watch<SyncProvider>().openConflicts;
+    return AlertDialog(
+      title: Text('Sync Conflicts (${conflicts.length})'),
+      content: SizedBox(
+        width: double.maxFinite,
+        child: conflicts.isEmpty
+            ? const Text('No open conflicts.')
+            : ListView.separated(
+                shrinkWrap: true,
+                itemCount: conflicts.length,
+                separatorBuilder: (_, _) => const Divider(height: 16),
+                itemBuilder: (_, i) {
+                  final c = conflicts[i];
+                  final busy = _busyId == c.id;
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '${c.entityType.toUpperCase()} (${c.isFinancial ? 'Financial' : 'Metadata'})',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w700,
+                          color: c.isFinancial ? AppColors.error : null,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        'Local v${c.localVersion} (${AppFormatters.dateTime(c.localUpdatedAt)})\n'
+                        'Remote v${c.remoteVersion} (${AppFormatters.dateTime(c.remoteUpdatedAt)})',
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                      const SizedBox(height: 6),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: OutlinedButton(
+                              onPressed: busy ? null : () => _resolve(c, 'keep_local'),
+                              child: const Text('Keep Local'),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: ElevatedButton(
+                              onPressed: busy ? null : () => _resolve(c, 'accept_remote'),
+                              child: const Text('Accept Remote'),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  );
+                },
+              ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Close'),
         ),
       ],
     );

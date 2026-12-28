@@ -20,6 +20,8 @@ class PreferencesService {
   static const String _keyDueAlerts = 'due_alerts';
   static const String _keySyncBaseUrl = 'sync_base_url';
   static const String _keyLastSyncedAt = 'last_synced_at';
+  static const String _keyLastBackupAt = 'last_backup_at';
+  static const String _keyDeviceId = 'device_id';
   static const String _keyAppPin = 'app_pin_enabled';
 
   Future<String?> getActiveUserId() async => (await _store).getString(_keyActiveUserId);
@@ -77,6 +79,16 @@ class PreferencesService {
       (await _store).getString(_keyLastSyncedAt);
   Future<void> setLastSyncedAt(String iso) async =>
       (await _store).setString(_keyLastSyncedAt, iso);
+
+  Future<String?> getLastBackupAt() async =>
+      (await _store).getString(_keyLastBackupAt);
+  Future<void> setLastBackupAt(String iso) async =>
+      (await _store).setString(_keyLastBackupAt, iso);
+
+  Future<String?> getDeviceId() async =>
+      (await _store).getString(_keyDeviceId);
+  Future<void> setDeviceId(String id) async =>
+      (await _store).setString(_keyDeviceId, id);
 
   Future<bool> getAppLockEnabled() async =>
       (await _store).getBool(_keyAppPin) ?? false;
