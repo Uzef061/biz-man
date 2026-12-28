@@ -473,7 +473,10 @@ class _EditBusinessDialogState extends State<_EditBusinessDialog> {
               isExpanded: true,
               decoration: const InputDecoration(labelText: 'Currency'),
               items: AppFormatters.currencySymbols.keys
-                  .map((c) => DropdownMenuItem(value: c, child: Text(c)))
+                  .map((c) => DropdownMenuItem(
+                        value: c,
+                        child: Text('$c (${AppFormatters.symbolFor(c).trim()})'),
+                      ))
                   .toList(),
               onChanged: _saving
                   ? null

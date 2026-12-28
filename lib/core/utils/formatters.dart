@@ -5,6 +5,7 @@ class AppFormatters {
 
   static const Map<String, String> currencySymbols = {
     'INR': '₹',
+    'NPR': 'रू',
     'USD': '\$',
     'EUR': '€',
     'GBP': '£',

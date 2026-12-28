@@ -14,7 +14,7 @@ import '../../domain/models/sale.dart';
 class ExportService {
   ExportService._();
 
-  /// Replaces non-ASCII currency symbols (like ₹, €, ৳) with PDF-safe ASCII
+  /// Replaces non-ASCII currency symbols (like ₹, रू, €, ৳) with PDF-safe ASCII
   /// labels because built-in Helvetica lacks Unicode currency glyphs offline.
   static String _pdfMoney(double amount, String currencyCode) {
     final code = currencyCode.toUpperCase();
@@ -26,6 +26,7 @@ class ExportService {
 
   static String _sanitizeForPdf(String text) => text
       .replaceAll('₹', 'INR ')
+      .replaceAll('रू', 'NPR ')
       .replaceAll('€', 'EUR ')
       .replaceAll('£', 'GBP ')
       .replaceAll('৳', 'BDT ')
