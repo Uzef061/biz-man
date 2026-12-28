@@ -392,5 +392,39 @@ void main() {
     expect(cf.financingNet, 2000);
     expect(cf.investingNet, -800);
     expect(cf.operatingNet, 100); // +200 sale receipt - 100 internet expense
+
+    // Phase 2 integrity checks:
+    // 1. Over-removal in adjustStock must throw instead of desyncing GL vs physical stock
+    await expectLater(
+      () => invRepo.adjustStock(
+        businessId: bizA.id,
+        productId: product.id,
+        quantityChange: -999,
+        stockBucket: 'saleable',
+        reason: 'Over-removal test',
+      ),
+      throwsStateError,
+    );
+
+    // 2. moveFromSaleableToDamaged & manual journal entry must enqueue sync_queue entries
+    final beforeSync = await syncRepo.getPendingCount(bizA.id);
+    await invRepo.adjustStock(
+      businessId: bizA.id,
+      productId: product.id,
+      quantityChange: 1,
+      stockBucket: 'saleable',
+      reason: 'Shelf damage',
+      moveFromSaleableToDamaged: true,
+    );
+    await accRepo.postManualJournalEntry(
+      businessId: bizA.id,
+      entryDate: DateTime.now(),
+      description: 'Manual audit adjustment',
+      debitAccountCode: SeedAccounts.otherExpense,
+      creditAccountCode: SeedAccounts.cash,
+      amount: 50,
+    );
+    final afterSync = await syncRepo.getPendingCount(bizA.id);
+    expect(afterSync, beforeSync + 2);
   });
 }

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/formatters.dart';
+import '../../../core/utils/id_generator.dart';
 import '../../../core/widgets/app_card.dart';
 import '../../../core/widgets/empty_state.dart';
 import '../../../data/database/seed_accounts.dart';
@@ -20,83 +21,14 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
   String _selectedCat = 'All';
 
   Future<void> _addExpense() async {
-    final amountCtrl = TextEditingController();
-    final descCtrl = TextEditingController();
-    String category = SeedAccounts.defaultExpenseCategories.first;
-    String method = 'cash';
-
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setD) => AlertDialog(
-          title: const Text('Add Expense'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                DropdownButtonFormField<String>(
-                  initialValue: category,
-                  isExpanded: true,
-                  decoration: const InputDecoration(labelText: 'Category'),
-                  items: SeedAccounts.defaultExpenseCategories
-                      .map((c) => DropdownMenuItem(value: c, child: Text(c)))
-                      .toList(),
-                  onChanged: (v) {
-                    if (v != null) setD(() => category = v);
-                  },
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: amountCtrl,
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                  decoration: const InputDecoration(labelText: 'Amount *'),
-                ),
-                const SizedBox(height: 10),
-                DropdownButtonFormField<String>(
-                  initialValue: method,
-                  decoration: const InputDecoration(labelText: 'Payment Method'),
-                  items: const [
-                    DropdownMenuItem(value: 'cash', child: Text('Cash')),
-                    DropdownMenuItem(value: 'bank', child: Text('Bank')),
-                    DropdownMenuItem(value: 'upi', child: Text('UPI')),
-                  ],
-                  onChanged: (v) {
-                    if (v != null) setD(() => method = v);
-                  },
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: descCtrl,
-                  decoration: const InputDecoration(labelText: 'Description'),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-            ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Save')),
-          ],
-        ),
-      ),
-    );
-
-    if (ok != true || !mounted) return;
-    final amt = double.tryParse(amountCtrl.text.trim()) ?? 0;
-    if (amt <= 0) return;
-
     final bizId = context.read<BusinessProvider>().businessId;
     if (bizId == null) return;
-    await context.read<OperationsProvider>().recordExpense(
-          businessId: bizId,
-          category: category,
-          amount: amt,
-          expenseDate: DateTime.now(),
-          paymentMethod: method,
-          description: descCtrl.text.trim(),
-        );
-    if (!mounted) return;
-    await context.read<SyncProvider>().refresh(bizId);
-    if (mounted) {
+    final saved = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _AddExpenseDialog(businessId: bizId),
+    );
+    if (saved == true && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Expense recorded.')),
       );
@@ -215,6 +147,145 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
         icon: const Icon(Icons.add),
         label: const Text('Add Expense'),
       ),
+    );
+  }
+}
+
+class _AddExpenseDialog extends StatefulWidget {
+  const _AddExpenseDialog({required this.businessId});
+  final String businessId;
+
+  @override
+  State<_AddExpenseDialog> createState() => _AddExpenseDialogState();
+}
+
+class _AddExpenseDialogState extends State<_AddExpenseDialog> {
+  final _amountCtrl = TextEditingController();
+  final _descCtrl = TextEditingController();
+  final String _idempotencyKey = IdGenerator.newId();
+  String _category = SeedAccounts.defaultExpenseCategories.first;
+  String _method = 'cash';
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _amountCtrl.dispose();
+    _descCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_saving) return;
+    final amt = double.tryParse(_amountCtrl.text.trim()) ?? 0;
+    if (amt <= 0) {
+      setState(() => _error = 'Enter a positive expense amount.');
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      final ops = context.read<OperationsProvider>();
+      final sync = context.read<SyncProvider>();
+      await ops.recordExpense(
+        businessId: widget.businessId,
+        category: _category,
+        amount: amt,
+        expenseDate: DateTime.now(),
+        paymentMethod: _method,
+        description: _descCtrl.text.trim(),
+        idempotencyKey: _idempotencyKey,
+      );
+      await sync.refresh(widget.businessId);
+      if (mounted) Navigator.pop(context, true);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = 'Failed to save expense: $e';
+          _saving = false;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Add Expense'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            DropdownButtonFormField<String>(
+              initialValue: _category,
+              isExpanded: true,
+              decoration: const InputDecoration(labelText: 'Category'),
+              items: SeedAccounts.defaultExpenseCategories
+                  .map((c) => DropdownMenuItem(value: c, child: Text(c)))
+                  .toList(),
+              onChanged: _saving
+                  ? null
+                  : (v) {
+                      if (v != null) setState(() => _category = v);
+                    },
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _amountCtrl,
+              enabled: !_saving,
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              decoration: const InputDecoration(labelText: 'Amount *'),
+            ),
+            const SizedBox(height: 10),
+            DropdownButtonFormField<String>(
+              initialValue: _method,
+              isExpanded: true,
+              decoration: const InputDecoration(labelText: 'Payment Method'),
+              items: const [
+                DropdownMenuItem(value: 'cash', child: Text('Cash')),
+                DropdownMenuItem(value: 'bank', child: Text('Bank')),
+                DropdownMenuItem(value: 'upi', child: Text('UPI')),
+              ],
+              onChanged: _saving
+                  ? null
+                  : (v) {
+                      if (v != null) setState(() => _method = v);
+                    },
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _descCtrl,
+              enabled: !_saving,
+              decoration: const InputDecoration(labelText: 'Description'),
+            ),
+            if (_error != null) ...[
+              const SizedBox(height: 10),
+              Text(
+                _error!,
+                style: const TextStyle(color: AppColors.error, fontSize: 12),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _saving ? null : () => Navigator.pop(context, false),
+          child: const Text('Cancel'),
+        ),
+        ElevatedButton(
+          onPressed: _saving ? null : _submit,
+          child: _saving
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                )
+              : const Text('Save'),
+        ),
+      ],
     );
   }
 }

@@ -35,71 +35,21 @@ class _PartiesScreenState extends State<PartiesScreen>
   }
 
   Future<void> _showPartyDialog({required bool isCustomer}) async {
-    final nameCtrl = TextEditingController();
-    final phoneCtrl = TextEditingController();
-    final addressCtrl = TextEditingController();
-    final emailCtrl = TextEditingController();
-
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(isCustomer ? 'Add Customer' : 'Add Supplier'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: nameCtrl,
-                decoration: const InputDecoration(labelText: 'Name *'),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: phoneCtrl,
-                keyboardType: TextInputType.phone,
-                decoration: const InputDecoration(labelText: 'Phone Number'),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: addressCtrl,
-                decoration: const InputDecoration(labelText: 'Address'),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: emailCtrl,
-                keyboardType: TextInputType.emailAddress,
-                decoration: const InputDecoration(labelText: 'Email (Optional)'),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-          ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Save')),
-        ],
-      ),
-    );
-
-    if (ok != true || !mounted) return;
-    if (nameCtrl.text.trim().isEmpty) return;
     final bizId = context.read<BusinessProvider>().businessId;
     if (bizId == null) return;
-
-    final prov = context.read<PartyProvider>();
-    if (isCustomer) {
-      await prov.saveCustomer(
+    final saved = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _PartyFormDialog(
         businessId: bizId,
-        name: nameCtrl.text,
-        phone: phoneCtrl.text,
-        address: addressCtrl.text,
-        email: emailCtrl.text,
-      );
-    } else {
-      await prov.saveSupplier(
-        businessId: bizId,
-        name: nameCtrl.text,
-        phone: phoneCtrl.text,
-        address: addressCtrl.text,
-        email: emailCtrl.text,
+        isCustomer: isCustomer,
+      ),
+    );
+    if (saved == true && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(isCustomer ? 'Customer saved.' : 'Supplier saved.'),
+        ),
       );
     }
   }
@@ -262,6 +212,139 @@ class _PartiesScreenState extends State<PartiesScreen>
         icon: const Icon(Icons.person_add_alt_1_outlined),
         label: const Text('Add Party'),
       ),
+    );
+  }
+}
+
+class _PartyFormDialog extends StatefulWidget {
+  const _PartyFormDialog({
+    required this.businessId,
+    required this.isCustomer,
+  });
+
+  final String businessId;
+  final bool isCustomer;
+
+  @override
+  State<_PartyFormDialog> createState() => _PartyFormDialogState();
+}
+
+class _PartyFormDialogState extends State<_PartyFormDialog> {
+  final _nameCtrl = TextEditingController();
+  final _phoneCtrl = TextEditingController();
+  final _addressCtrl = TextEditingController();
+  final _emailCtrl = TextEditingController();
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _phoneCtrl.dispose();
+    _addressCtrl.dispose();
+    _emailCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_saving) return;
+    if (_nameCtrl.text.trim().isEmpty) {
+      setState(() => _error = 'Name is required.');
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      final prov = context.read<PartyProvider>();
+      if (widget.isCustomer) {
+        await prov.saveCustomer(
+          businessId: widget.businessId,
+          name: _nameCtrl.text,
+          phone: _phoneCtrl.text,
+          address: _addressCtrl.text,
+          email: _emailCtrl.text,
+        );
+      } else {
+        await prov.saveSupplier(
+          businessId: widget.businessId,
+          name: _nameCtrl.text,
+          phone: _phoneCtrl.text,
+          address: _addressCtrl.text,
+          email: _emailCtrl.text,
+        );
+      }
+      if (mounted) Navigator.pop(context, true);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = 'Failed to save: $e';
+          _saving = false;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.isCustomer ? 'Add Customer' : 'Add Supplier'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: _nameCtrl,
+              enabled: !_saving,
+              decoration: const InputDecoration(labelText: 'Name *'),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _phoneCtrl,
+              enabled: !_saving,
+              keyboardType: TextInputType.phone,
+              decoration: const InputDecoration(labelText: 'Phone Number'),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _addressCtrl,
+              enabled: !_saving,
+              decoration: const InputDecoration(labelText: 'Address'),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _emailCtrl,
+              enabled: !_saving,
+              keyboardType: TextInputType.emailAddress,
+              decoration: const InputDecoration(labelText: 'Email (Optional)'),
+            ),
+            if (_error != null) ...[
+              const SizedBox(height: 10),
+              Text(
+                _error!,
+                style: const TextStyle(color: AppColors.error, fontSize: 12),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _saving ? null : () => Navigator.pop(context, false),
+          child: const Text('Cancel'),
+        ),
+        ElevatedButton(
+          onPressed: _saving ? null : _submit,
+          child: _saving
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                )
+              : const Text('Save'),
+        ),
+      ],
     );
   }
 }

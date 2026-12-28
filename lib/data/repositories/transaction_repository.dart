@@ -95,6 +95,69 @@ class PurchaseReturnLineDraft {
   double get lineTotal => quantity * unitCost;
 }
 
+class ReturnAllocation {
+  const ReturnAllocation({
+    required this.grossAmount,
+    required this.discountShare,
+    required this.netAmount,
+    required this.taxAmount,
+    required this.totalRefund,
+  });
+
+  final double grossAmount;
+  final double discountShare;
+  final double netAmount;
+  final double taxAmount;
+  final double totalRefund;
+
+  static double _round2(double v) => (v * 100).roundToDouble() / 100;
+
+  /// Computes exact proportional discount and tax allocation against the
+  /// original invoice. When [isFinalReturn] is true (all remaining returnable
+  /// items are returned), residual cents are reconciled so cumulative returns
+  /// equal the original invoice total exactly.
+  static ReturnAllocation compute({
+    required double invoiceSubtotal,
+    required double invoiceDiscount,
+    required double invoiceTax,
+    required double selectedGross,
+    required double alreadyReturnedNet,
+    required double alreadyReturnedTax,
+    required bool isFinalReturn,
+  }) {
+    final netInvoice = _round2((invoiceSubtotal - invoiceDiscount).clamp(0.0, double.infinity));
+    final remainingNet = _round2((netInvoice - alreadyReturnedNet).clamp(0.0, netInvoice));
+    final remainingTax = _round2((invoiceTax - alreadyReturnedTax).clamp(0.0, invoiceTax));
+
+    if (isFinalReturn) {
+      final net = remainingNet;
+      final tax = remainingTax;
+      final total = _round2(net + tax);
+      final disc = _round2((selectedGross - net).clamp(0.0, invoiceDiscount));
+      return ReturnAllocation(
+        grossAmount: _round2(selectedGross),
+        discountShare: disc,
+        netAmount: net,
+        taxAmount: tax,
+        totalRefund: total,
+      );
+    }
+
+    final discountRatio = invoiceSubtotal > 0 ? (selectedGross / invoiceSubtotal) : 0.0;
+    final discountShare = _round2((invoiceDiscount * discountRatio).clamp(0.0, selectedGross));
+    final rawNet = _round2((selectedGross - discountShare).clamp(0.0, remainingNet));
+    final taxRatio = netInvoice > 0 ? (invoiceTax / netInvoice) : 0.0;
+    final rawTax = _round2((rawNet * taxRatio).clamp(0.0, remainingTax));
+    return ReturnAllocation(
+      grossAmount: _round2(selectedGross),
+      discountShare: discountShare,
+      netAmount: rawNet,
+      taxAmount: rawTax,
+      totalRefund: _round2(rawNet + rawTax),
+    );
+  }
+}
+
 class TransactionRepository {
   TransactionRepository({DatabaseHelper? dbHelper})
       : _dbHelper = dbHelper ?? DatabaseHelper.instance;
@@ -652,6 +715,7 @@ class TransactionRepository {
     required String refundMethod, // cash, bank, store_credit, due_adjustment
     String reason = '',
     DateTime? returnDate,
+    String? idempotencyKey,
   }) async {
     if (items.isEmpty) {
       throw ArgumentError('Select at least one item to return.');
@@ -661,37 +725,134 @@ class TransactionRepository {
     final date = returnDate ?? now;
 
     return db.transaction((txn) async {
-      final seq = await _dbHelper.nextSequence(txn, businessId, 'SRN');
-      final creditNoteNo = IdGenerator.reference('SRN', seq);
-      final returnId = IdGenerator.newId();
-
-      double totalAmount = 0;
-      double saleableCogs = 0;
-      double damagedCogs = 0;
-      final savedItems = <SalesReturnItem>[];
-
-      for (final draft in items) {
-        final origRows = await txn.query(
-          'sale_items',
+      if (idempotencyKey != null && idempotencyKey.isNotEmpty) {
+        final dup = await txn.query(
+          'sales_returns',
           where: 'id = ?',
-          whereArgs: [draft.saleItemId],
+          whereArgs: [idempotencyKey],
           limit: 1,
         );
-        if (origRows.isEmpty) throw StateError('Original sale item not found.');
-        final origItem = SaleItem.fromMap(origRows.first);
-        if (draft.quantity > origItem.returnableQty + 0.0001) {
+        if (dup.isNotEmpty) {
+          final dupItems = await txn.query(
+            'sales_return_items',
+            where: 'sales_return_id = ?',
+            whereArgs: [idempotencyKey],
+          );
+          return SalesReturn.fromMap(
+            dup.first,
+            items: dupItems.map(SalesReturnItem.fromMap).toList(),
+          );
+        }
+      }
+
+      // Always read the original sale from the database as the source of truth.
+      final saleRows = await txn.query(
+        'sales',
+        where: 'id = ? AND business_id = ?',
+        whereArgs: [originalSale.id, businessId],
+        limit: 1,
+      );
+      if (saleRows.isEmpty) throw StateError('Original sale invoice not found.');
+      final dbSale = Sale.fromMap(saleRows.first);
+
+      final allSaleItemRows = await txn.query(
+        'sale_items',
+        where: 'sale_id = ?',
+        whereArgs: [dbSale.id],
+      );
+      final allOrigItems = {
+        for (final r in allSaleItemRows) r['id'] as String: SaleItem.fromMap(r),
+      };
+
+      // Validate quantities and compute gross selected value using original line totals.
+      double selectedGross = 0;
+      final qtyByOrigId = <String, double>{};
+      for (final draft in items) {
+        if (draft.quantity <= 0) {
+          throw ArgumentError('Return quantity must be positive for "${draft.productName}".');
+        }
+        final origItem = allOrigItems[draft.saleItemId];
+        if (origItem == null) throw StateError('Original sale item not found.');
+        final prev = qtyByOrigId[draft.saleItemId] ?? 0;
+        final combined = prev + draft.quantity;
+        if (combined > origItem.returnableQty + 0.0001) {
           throw StateError(
             'Return qty exceeds returnable qty (${origItem.returnableQty}) for ${origItem.productName}.',
           );
         }
+        qtyByOrigId[draft.saleItemId] = combined;
+        final effectiveLineUnit =
+            origItem.quantity > 0 ? origItem.lineTotal / origItem.quantity : draft.unitPrice;
+        selectedGross += draft.quantity * effectiveLineUnit;
+      }
 
-        totalAmount += draft.lineTotal;
+      // Check whether this return exhausts all remaining returnable quantities.
+      final isFinalReturn = allOrigItems.values.every((orig) {
+        final returningNow = qtyByOrigId[orig.id] ?? 0;
+        return (orig.returnableQty - returningNow) <= 0.0001;
+      });
+
+      // Read cumulative prior returned net & tax straight from the ledger.
+      final priorRows = await txn.rawQuery(
+        '''
+        SELECT le.account_code, COALESCE(SUM(le.debit), 0) AS dr
+        FROM ledger_entries le
+        INNER JOIN sales_returns sr ON sr.id = le.source_id
+        WHERE le.business_id = ?
+          AND le.source_type = 'sales_return'
+          AND sr.sale_id = ?
+          AND le.account_code IN (?, ?)
+        GROUP BY le.account_code
+        ''',
+        [businessId, dbSale.id, SeedAccounts.salesReturns, SeedAccounts.taxPayable],
+      );
+      double alreadyReturnedNet = 0;
+      double alreadyReturnedTax = 0;
+      for (final r in priorRows) {
+        final code = r['account_code'] as String;
+        final dr = (r['dr'] as num? ?? 0).toDouble();
+        if (code == SeedAccounts.salesReturns) alreadyReturnedNet = dr;
+        if (code == SeedAccounts.taxPayable) alreadyReturnedTax = dr;
+      }
+
+      final allocation = ReturnAllocation.compute(
+        invoiceSubtotal: dbSale.subtotal,
+        invoiceDiscount: dbSale.discountAmount,
+        invoiceTax: dbSale.taxAmount,
+        selectedGross: selectedGross,
+        alreadyReturnedNet: alreadyReturnedNet,
+        alreadyReturnedTax: alreadyReturnedTax,
+        isFinalReturn: isFinalReturn,
+      );
+      final totalAmount = allocation.totalRefund;
+      final alreadyTotal = alreadyReturnedNet + alreadyReturnedTax;
+      if (totalAmount > (dbSale.totalAmount - alreadyTotal) + 0.01) {
+        throw StateError('Return value exceeds remaining refundable invoice amount.');
+      }
+
+      final seq = await _dbHelper.nextSequence(txn, businessId, 'SRN');
+      final creditNoteNo = IdGenerator.reference('SRN', seq);
+      final returnId = idempotencyKey ?? IdGenerator.newId();
+
+      double saleableCogs = 0;
+      double damagedCogs = 0;
+      final savedItems = <SalesReturnItem>[];
+      final updatedReturnedById = <String, double>{};
+
+      for (final draft in items) {
+        final origItem = allOrigItems[draft.saleItemId]!;
+        final effectiveLineUnit =
+            origItem.quantity > 0 ? origItem.lineTotal / origItem.quantity : draft.unitPrice;
         final cogs = draft.quantity * origItem.unitCost;
 
-        // Track returned qty on the original line without changing sale totals
+        final prevReturned = updatedReturnedById[origItem.id] ?? origItem.returnedQty;
+        final newReturned = prevReturned + draft.quantity;
+        updatedReturnedById[origItem.id] = newReturned;
+
+        // Track returned qty on the original line without changing sale totals.
         await txn.update(
           'sale_items',
-          {'returned_qty': origItem.returnedQty + draft.quantity},
+          {'returned_qty': newReturned},
           where: 'id = ?',
           whereArgs: [origItem.id],
         );
@@ -770,9 +931,9 @@ class TransactionRepository {
           productId: draft.productId,
           productName: draft.productName,
           quantity: draft.quantity,
-          unitPrice: draft.unitPrice,
+          unitPrice: effectiveLineUnit,
           unitCost: origItem.unitCost,
-          lineTotal: draft.lineTotal,
+          lineTotal: draft.quantity * effectiveLineUnit,
           isDamaged: draft.isDamaged,
           reason: draft.reason,
         ));
@@ -782,10 +943,10 @@ class TransactionRepository {
         id: returnId,
         businessId: businessId,
         creditNoteNumber: creditNoteNo,
-        saleId: originalSale.id,
-        invoiceNumber: originalSale.invoiceNumber,
-        customerId: originalSale.customerId,
-        customerName: originalSale.customerName,
+        saleId: dbSale.id,
+        invoiceNumber: dbSale.invoiceNumber,
+        customerId: dbSale.customerId,
+        customerName: dbSale.customerName,
         returnDate: date,
         totalAmount: totalAmount,
         refundMethod: refundMethod,
@@ -863,8 +1024,17 @@ class TransactionRepository {
       }
 
       final lines = <JournalLineInput>[
-        JournalLineInput(accountCode: SeedAccounts.salesReturns, debit: totalAmount),
+        JournalLineInput(
+          accountCode: SeedAccounts.salesReturns,
+          debit: allocation.netAmount,
+        ),
       ];
+      if (allocation.taxAmount > 0) {
+        lines.add(JournalLineInput(
+          accountCode: SeedAccounts.taxPayable,
+          debit: allocation.taxAmount,
+        ));
+      }
       if (refundMethod == 'due_adjustment') {
         if (arReduction > 0) {
           lines.add(JournalLineInput(
@@ -949,6 +1119,7 @@ class TransactionRepository {
     required String refundMethod, // due_adjustment, cash, bank
     String reason = '',
     DateTime? returnDate,
+    String? idempotencyKey,
   }) async {
     if (items.isEmpty) {
       throw ArgumentError('Select at least one item to return.');
@@ -958,32 +1129,123 @@ class TransactionRepository {
     final date = returnDate ?? now;
 
     return db.transaction((txn) async {
-      final seq = await _dbHelper.nextSequence(txn, businessId, 'PRN');
-      final debitNoteNo = IdGenerator.reference('PRN', seq);
-      final returnId = IdGenerator.newId();
-      double totalAmount = 0;
-      final savedItems = <PurchaseReturnItem>[];
-
-      for (final draft in items) {
-        final origRows = await txn.query(
-          'purchase_items',
+      if (idempotencyKey != null && idempotencyKey.isNotEmpty) {
+        final dup = await txn.query(
+          'purchase_returns',
           where: 'id = ?',
-          whereArgs: [draft.purchaseItemId],
+          whereArgs: [idempotencyKey],
           limit: 1,
         );
-        if (origRows.isEmpty) throw StateError('Original purchase item not found.');
-        final origItem = PurchaseItem.fromMap(origRows.first);
-        if (draft.quantity > origItem.returnableQty + 0.0001) {
+        if (dup.isNotEmpty) {
+          final dupItems = await txn.query(
+            'purchase_return_items',
+            where: 'purchase_return_id = ?',
+            whereArgs: [idempotencyKey],
+          );
+          return PurchaseReturn.fromMap(
+            dup.first,
+            items: dupItems.map(PurchaseReturnItem.fromMap).toList(),
+          );
+        }
+      }
+
+      // Always read the original purchase from DB as the source of truth.
+      final purRows = await txn.query(
+        'purchases',
+        where: 'id = ? AND business_id = ?',
+        whereArgs: [originalPurchase.id, businessId],
+        limit: 1,
+      );
+      if (purRows.isEmpty) throw StateError('Original purchase not found.');
+      final dbPurchase = Purchase.fromMap(purRows.first);
+
+      final allPurItemRows = await txn.query(
+        'purchase_items',
+        where: 'purchase_id = ?',
+        whereArgs: [dbPurchase.id],
+      );
+      final allOrigItems = {
+        for (final r in allPurItemRows) r['id'] as String: PurchaseItem.fromMap(r),
+      };
+
+      double selectedGross = 0;
+      final qtyByOrigId = <String, double>{};
+      for (final draft in items) {
+        if (draft.quantity <= 0) {
+          throw ArgumentError('Return quantity must be positive for "${draft.productName}".');
+        }
+        final origItem = allOrigItems[draft.purchaseItemId];
+        if (origItem == null) throw StateError('Original purchase item not found.');
+        final prev = qtyByOrigId[draft.purchaseItemId] ?? 0;
+        final combined = prev + draft.quantity;
+        if (combined > origItem.returnableQty + 0.0001) {
           throw StateError(
             'Return qty exceeds returnable qty (${origItem.returnableQty}) for ${origItem.productName}.',
           );
         }
+        qtyByOrigId[draft.purchaseItemId] = combined;
+        final effectiveLineUnit =
+            origItem.quantity > 0 ? origItem.lineTotal / origItem.quantity : draft.unitCost;
+        selectedGross += draft.quantity * effectiveLineUnit;
+      }
 
-        totalAmount += draft.lineTotal;
+      final isFinalReturn = allOrigItems.values.every((orig) {
+        final returningNow = qtyByOrigId[orig.id] ?? 0;
+        return (orig.returnableQty - returningNow) <= 0.0001;
+      });
+
+      final priorRows = await txn.rawQuery(
+        '''
+        SELECT le.account_code, COALESCE(SUM(le.credit), 0) AS cr
+        FROM ledger_entries le
+        INNER JOIN purchase_returns pr ON pr.id = le.source_id
+        WHERE le.business_id = ?
+          AND le.source_type = 'purchase_return'
+          AND pr.purchase_id = ?
+          AND le.account_code IN (?, ?)
+        GROUP BY le.account_code
+        ''',
+        [businessId, dbPurchase.id, SeedAccounts.inventory, SeedAccounts.taxPayable],
+      );
+      double alreadyReturnedNet = 0;
+      double alreadyReturnedTax = 0;
+      for (final r in priorRows) {
+        final code = r['account_code'] as String;
+        final cr = (r['cr'] as num? ?? 0).toDouble();
+        if (code == SeedAccounts.inventory) alreadyReturnedNet = cr;
+        if (code == SeedAccounts.taxPayable) alreadyReturnedTax = cr;
+      }
+
+      final allocation = ReturnAllocation.compute(
+        invoiceSubtotal: dbPurchase.subtotal,
+        invoiceDiscount: dbPurchase.discountAmount,
+        invoiceTax: dbPurchase.taxAmount,
+        selectedGross: selectedGross,
+        alreadyReturnedNet: alreadyReturnedNet,
+        alreadyReturnedTax: alreadyReturnedTax,
+        isFinalReturn: isFinalReturn,
+      );
+      final totalAmount = allocation.totalRefund;
+      final alreadyTotal = alreadyReturnedNet + alreadyReturnedTax;
+      if (totalAmount > (dbPurchase.totalAmount - alreadyTotal) + 0.01) {
+        throw StateError('Return value exceeds remaining refundable purchase amount.');
+      }
+
+      final seq = await _dbHelper.nextSequence(txn, businessId, 'PRN');
+      final debitNoteNo = IdGenerator.reference('PRN', seq);
+      final returnId = idempotencyKey ?? IdGenerator.newId();
+      final savedItems = <PurchaseReturnItem>[];
+      final updatedReturnedById = <String, double>{};
+
+      for (final draft in items) {
+        final origItem = allOrigItems[draft.purchaseItemId]!;
+        final prevReturned = updatedReturnedById[origItem.id] ?? origItem.returnedQty;
+        final newReturned = prevReturned + draft.quantity;
+        updatedReturnedById[origItem.id] = newReturned;
 
         await txn.update(
           'purchase_items',
-          {'returned_qty': origItem.returnedQty + draft.quantity},
+          {'returned_qty': newReturned},
           where: 'id = ?',
           whereArgs: [origItem.id],
         );
@@ -1122,7 +1384,7 @@ class TransactionRepository {
         entryDate: date,
         sourceType: 'purchase_return',
         sourceId: returnId,
-        description: 'Purchase return $debitNoteNo (${originalPurchase.referenceNumber})',
+        description: 'Purchase return $debitNoteNo (${dbPurchase.referenceNumber})',
         lines: [
           JournalLineInput(
             accountCode: debitAccount,
@@ -1130,13 +1392,18 @@ class TransactionRepository {
             paymentMethod: (refundMethod == 'cash' || refundMethod == 'bank')
                 ? refundMethod
                 : null,
-            partyType: originalPurchase.supplierId != null ? 'supplier' : null,
-            partyId: originalPurchase.supplierId,
+            partyType: dbPurchase.supplierId != null ? 'supplier' : null,
+            partyId: dbPurchase.supplierId,
           ),
           JournalLineInput(
             accountCode: SeedAccounts.inventory,
-            credit: totalAmount,
+            credit: allocation.netAmount,
           ),
+          if (allocation.taxAmount > 0)
+            JournalLineInput(
+              accountCode: SeedAccounts.taxPayable,
+              credit: allocation.taxAmount,
+            ),
         ],
       );
 

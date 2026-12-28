@@ -19,6 +19,7 @@ class BusinessProvider extends ChangeNotifier {
   List<MeasurementUnit> _units = [];
   bool _isLoading = false;
   bool _checked = false;
+  int _loadEpoch = 0;
 
   BusinessProfile? get profile => _profile;
   String? get businessId => _profile?.id;
@@ -30,18 +31,31 @@ class BusinessProvider extends ChangeNotifier {
   bool get hasBusiness => _profile != null;
 
   Future<void> loadForUser(String userId) async {
+    final epoch = ++_loadEpoch;
     _isLoading = true;
     notifyListeners();
     try {
-      _profile = await _repo.getPrimaryBusinessForUser(userId);
-      if (_profile != null) {
-        await _prefs.setActiveBusinessId(_profile!.id);
-        await _loadMeta(_profile!.id);
+      final profile = await _repo.getPrimaryBusinessForUser(userId);
+      if (epoch != _loadEpoch) return;
+      _profile = profile;
+      if (profile != null) {
+        await _prefs.setActiveBusinessId(profile.id);
+        final cats = await _repo.getCategories(profile.id);
+        final units = await _repo.getUnits(profile.id);
+        if (epoch != _loadEpoch) return;
+        _categories = cats;
+        _units = units;
+      } else {
+        await _prefs.setActiveBusinessId(null);
+        _categories = [];
+        _units = [];
       }
       _checked = true;
     } finally {
-      _isLoading = false;
-      notifyListeners();
+      if (epoch == _loadEpoch) {
+        _isLoading = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -128,9 +142,11 @@ class BusinessProvider extends ChangeNotifier {
   }
 
   void clear() {
+    _loadEpoch++;
     _profile = null;
     _categories = [];
     _units = [];
+    _isLoading = false;
     _checked = false;
     notifyListeners();
   }

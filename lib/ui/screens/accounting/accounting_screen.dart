@@ -2,11 +2,13 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/formatters.dart';
+import '../../../core/utils/id_generator.dart';
 import '../../../core/widgets/app_card.dart';
 import '../../../data/database/seed_accounts.dart';
 import '../../../domain/models/accounting.dart';
 import '../../providers/business_provider.dart';
 import '../../providers/operations_provider.dart';
+import '../../providers/sync_provider.dart';
 
 class AccountingScreen extends StatefulWidget {
   const AccountingScreen({super.key});
@@ -63,94 +65,26 @@ class _AccountingScreenState extends State<AccountingScreen>
   }
 
   Future<void> _showJournalDialog() async {
-    final ops = context.read<OperationsProvider>();
-    final accounts = ops.accounts;
-    if (accounts.length < 2) return;
+    final bizId = context.read<BusinessProvider>().businessId;
+    final accounts = context.read<OperationsProvider>().accounts;
+    if (bizId == null || accounts.length < 2) return;
 
-    String drCode = accounts.first.code;
-    String crCode = accounts.last.code;
-    final amountCtrl = TextEditingController();
-    final descCtrl = TextEditingController();
-
-    final ok = await showDialog<bool>(
+    final saved = await showDialog<bool>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setD) => AlertDialog(
-          title: const Text('Manual Journal Entry'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                DropdownButtonFormField<String>(
-                  initialValue: drCode,
-                  isExpanded: true,
-                  decoration: const InputDecoration(labelText: 'Debit Account'),
-                  items: accounts
-                      .map((a) => DropdownMenuItem(
-                            value: a.code,
-                            child: Text('${a.code} • ${a.name}'),
-                          ))
-                      .toList(),
-                  onChanged: (v) {
-                    if (v != null) setD(() => drCode = v);
-                  },
-                ),
-                const SizedBox(height: 10),
-                DropdownButtonFormField<String>(
-                  initialValue: crCode,
-                  isExpanded: true,
-                  decoration: const InputDecoration(labelText: 'Credit Account'),
-                  items: accounts
-                      .map((a) => DropdownMenuItem(
-                            value: a.code,
-                            child: Text('${a.code} • ${a.name}'),
-                          ))
-                      .toList(),
-                  onChanged: (v) {
-                    if (v != null) setD(() => crCode = v);
-                  },
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: amountCtrl,
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                  decoration: const InputDecoration(labelText: 'Amount *'),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: descCtrl,
-                  decoration: const InputDecoration(labelText: 'Description *'),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-            ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Post')),
-          ],
-        ),
+      barrierDismissible: false,
+      builder: (_) => _ManualJournalDialog(
+        businessId: bizId,
+        accounts: accounts,
       ),
     );
-
-    if (ok != true || !mounted) return;
-    final amt = double.tryParse(amountCtrl.text.trim()) ?? 0;
-    if (amt <= 0 || drCode == crCode) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Enter a positive amount and distinct accounts.')),
-      );
-      return;
+    if (saved == true && mounted) {
+      await _load();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Journal entry posted.')),
+        );
+      }
     }
-    final bizId = context.read<BusinessProvider>().businessId;
-    if (bizId == null) return;
-    await ops.postManualJournalEntry(
-      businessId: bizId,
-      entryDate: DateTime.now(),
-      description: descCtrl.text.trim().isEmpty ? 'Manual adjustment' : descCtrl.text.trim(),
-      debitAccountCode: drCode,
-      creditAccountCode: crCode,
-      amount: amt,
-    );
-    await _load();
   }
 
   @override
@@ -490,6 +424,163 @@ class _FinRow extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _ManualJournalDialog extends StatefulWidget {
+  const _ManualJournalDialog({
+    required this.businessId,
+    required this.accounts,
+  });
+
+  final String businessId;
+  final List<Account> accounts;
+
+  @override
+  State<_ManualJournalDialog> createState() => _ManualJournalDialogState();
+}
+
+class _ManualJournalDialogState extends State<_ManualJournalDialog> {
+  late String _drCode;
+  late String _crCode;
+  final _amountCtrl = TextEditingController();
+  final _descCtrl = TextEditingController();
+  final String _idempotencyKey = IdGenerator.newId();
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _drCode = widget.accounts.first.code;
+    _crCode = widget.accounts.last.code;
+  }
+
+  @override
+  void dispose() {
+    _amountCtrl.dispose();
+    _descCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_saving) return;
+    final amt = double.tryParse(_amountCtrl.text.trim()) ?? 0;
+    if (amt <= 0 || _drCode == _crCode) {
+      setState(() => _error = 'Enter a positive amount and distinct accounts.');
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      final ops = context.read<OperationsProvider>();
+      final sync = context.read<SyncProvider>();
+      await ops.postManualJournalEntry(
+        businessId: widget.businessId,
+        entryDate: DateTime.now(),
+        description: _descCtrl.text.trim().isEmpty
+            ? 'Manual adjustment'
+            : _descCtrl.text.trim(),
+        debitAccountCode: _drCode,
+        creditAccountCode: _crCode,
+        amount: amt,
+        idempotencyKey: _idempotencyKey,
+      );
+      await sync.refresh(widget.businessId);
+      if (mounted) Navigator.pop(context, true);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = 'Failed to post entry: $e';
+          _saving = false;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Manual Journal Entry'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            DropdownButtonFormField<String>(
+              initialValue: _drCode,
+              isExpanded: true,
+              decoration: const InputDecoration(labelText: 'Debit Account'),
+              items: widget.accounts
+                  .map((a) => DropdownMenuItem(
+                        value: a.code,
+                        child: Text('${a.code} • ${a.name}'),
+                      ))
+                  .toList(),
+              onChanged: _saving
+                  ? null
+                  : (v) {
+                      if (v != null) setState(() => _drCode = v);
+                    },
+            ),
+            const SizedBox(height: 10),
+            DropdownButtonFormField<String>(
+              initialValue: _crCode,
+              isExpanded: true,
+              decoration: const InputDecoration(labelText: 'Credit Account'),
+              items: widget.accounts
+                  .map((a) => DropdownMenuItem(
+                        value: a.code,
+                        child: Text('${a.code} • ${a.name}'),
+                      ))
+                  .toList(),
+              onChanged: _saving
+                  ? null
+                  : (v) {
+                      if (v != null) setState(() => _crCode = v);
+                    },
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _amountCtrl,
+              enabled: !_saving,
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              decoration: const InputDecoration(labelText: 'Amount *'),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _descCtrl,
+              enabled: !_saving,
+              decoration: const InputDecoration(labelText: 'Description *'),
+            ),
+            if (_error != null) ...[
+              const SizedBox(height: 10),
+              Text(
+                _error!,
+                style: const TextStyle(color: AppColors.error, fontSize: 12),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _saving ? null : () => Navigator.pop(context, false),
+          child: const Text('Cancel'),
+        ),
+        ElevatedButton(
+          onPressed: _saving ? null : _submit,
+          child: _saving
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                )
+              : const Text('Post'),
+        ),
+      ],
     );
   }
 }

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../../core/utils/formatters.dart';
+import '../../../core/utils/id_generator.dart';
 import '../../../core/widgets/app_card.dart';
 import '../../../core/widgets/loading_button.dart';
 import '../../../data/repositories/transaction_repository.dart';
@@ -9,6 +10,7 @@ import '../../providers/business_provider.dart';
 import '../../providers/inventory_provider.dart';
 import '../../providers/operations_provider.dart';
 import '../../providers/party_provider.dart';
+import '../../providers/sync_provider.dart';
 
 class PurchaseReturnScreen extends StatefulWidget {
   const PurchaseReturnScreen({super.key, required this.purchase});
@@ -21,6 +23,7 @@ class PurchaseReturnScreen extends StatefulWidget {
 class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> {
   final Map<String, double> _qtyByItem = {};
   final _reasonCtrl = TextEditingController();
+  final String _idempotencyKey = IdGenerator.newId();
   String _refundMethod = 'due_adjustment';
   bool _saving = false;
 
@@ -38,15 +41,31 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> {
     super.dispose();
   }
 
-  double get _total {
-    double sum = 0;
+  ReturnAllocation get _preview {
+    double selectedGross = 0;
     for (final item in widget.purchase.items) {
-      sum += (_qtyByItem[item.id] ?? 0) * item.unitCost;
+      final qty = _qtyByItem[item.id] ?? 0;
+      if (qty <= 0) continue;
+      final unit = item.quantity > 0 ? item.lineTotal / item.quantity : item.unitCost;
+      selectedGross += qty * unit;
     }
-    return sum;
+    final isFinal = widget.purchase.items.every((item) {
+      final returning = _qtyByItem[item.id] ?? 0;
+      return (item.returnableQty - returning) <= 0.0001;
+    });
+    return ReturnAllocation.compute(
+      invoiceSubtotal: widget.purchase.subtotal,
+      invoiceDiscount: widget.purchase.discountAmount,
+      invoiceTax: widget.purchase.taxAmount,
+      selectedGross: selectedGross,
+      alreadyReturnedNet: 0,
+      alreadyReturnedTax: 0,
+      isFinalReturn: isFinal && widget.purchase.items.every((i) => i.returnedQty == 0),
+    );
   }
 
   Future<void> _submit() async {
+    if (_saving) return;
     final lines = <PurchaseReturnLineDraft>[];
     for (final item in widget.purchase.items) {
       final qty = _qtyByItem[item.id] ?? 0;
@@ -71,15 +90,18 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> {
     try {
       final inv = context.read<InventoryProvider>();
       final parties = context.read<PartyProvider>();
+      final sync = context.read<SyncProvider>();
       final ret = await context.read<OperationsProvider>().recordPurchaseReturn(
             businessId: widget.purchase.businessId,
             originalPurchase: widget.purchase,
             items: lines,
             refundMethod: _refundMethod,
             reason: _reasonCtrl.text.trim(),
+            idempotencyKey: _idempotencyKey,
           );
       await inv.load(widget.purchase.businessId);
       await parties.load(widget.purchase.businessId);
+      await sync.refresh(widget.purchase.businessId);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Debit note ${ret.debitNoteNumber} created.')),
@@ -165,12 +187,29 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> {
                   decoration: const InputDecoration(labelText: 'Reason'),
                 ),
                 const SizedBox(height: 12),
+                if (_preview.discountShare > 0)
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text('Pro-rata Discount'),
+                      Text('-${AppFormatters.currency(_preview.discountShare, currencyCode: cur)}'),
+                    ],
+                  ),
+                if (_preview.taxAmount > 0)
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text('Pro-rata Tax Reversal'),
+                      Text(AppFormatters.currency(_preview.taxAmount, currencyCode: cur)),
+                    ],
+                  ),
+                const SizedBox(height: 6),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
                     const Text('Debit Note Total', style: TextStyle(fontWeight: FontWeight.w700)),
                     Text(
-                      AppFormatters.currency(_total, currencyCode: cur),
+                      AppFormatters.currency(_preview.totalRefund, currencyCode: cur),
                       style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16),
                     ),
                   ],

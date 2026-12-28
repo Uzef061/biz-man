@@ -130,24 +130,58 @@ class AccountingRepository {
     required String debitAccountCode,
     required String creditAccountCode,
     required double amount,
+    String? idempotencyKey,
   }) async {
+    if (amount <= 0) throw ArgumentError('Journal amount must be greater than zero.');
+    if (debitAccountCode == creditAccountCode) {
+      throw ArgumentError('Debit and credit accounts must differ.');
+    }
     final db = await _dbHelper.database;
     await db.transaction((txn) async {
+      if (idempotencyKey != null && idempotencyKey.isNotEmpty) {
+        final dup = await txn.query(
+          'journal_entries',
+          columns: ['id'],
+          where: 'business_id = ? AND source_type = ? AND source_id = ?',
+          whereArgs: [businessId, 'manual_journal', idempotencyKey],
+          limit: 1,
+        );
+        if (dup.isNotEmpty) return;
+      }
       final seq = await _dbHelper.nextSequence(txn, businessId, 'JRN');
       final ref = IdGenerator.reference('JRN', seq);
-      await _dbHelper.createJournalEntry(
+      final sourceId = idempotencyKey ?? ref;
+      final journalId = await _dbHelper.createJournalEntry(
         txn,
         businessId: businessId,
         referenceNumber: ref,
         entryDate: entryDate,
         sourceType: 'manual_journal',
-        sourceId: ref,
+        sourceId: sourceId,
         description: description.trim(),
         lines: [
           JournalLineInput(accountCode: debitAccountCode, debit: amount),
           JournalLineInput(accountCode: creditAccountCode, credit: amount),
         ],
       );
+      if (journalId.isNotEmpty) {
+        await _dbHelper.enqueueSync(
+          txn,
+          businessId: businessId,
+          entityType: 'journal_entry',
+          entityId: journalId,
+          operation: 'insert',
+          payload: {
+            'id': journalId,
+            'reference_number': ref,
+            'entry_date': entryDate.toIso8601String(),
+            'description': description.trim(),
+            'debit_account_code': debitAccountCode,
+            'credit_account_code': creditAccountCode,
+            'amount': amount,
+          },
+        );
+      }
     });
   }
 

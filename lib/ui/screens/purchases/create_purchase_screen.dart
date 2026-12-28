@@ -96,15 +96,30 @@ class _CreatePurchaseScreenState extends State<CreatePurchaseScreen> {
         },
       ),
     );
-    if (picked == null) return;
+    if (picked == null || !mounted) return;
     setState(() {
-      _lines.add(_PurchaseDraft(
-        product: picked,
-        qtyCtrl: TextEditingController(text: '10'),
-        costCtrl: TextEditingController(text: picked.purchaseCost.toString()),
-      ));
+      final idx = _lines.indexWhere((l) => l.product.id == picked.id);
+      if (idx >= 0) {
+        final nextQty = _lines[idx].qty + 1;
+        _lines[idx].qtyCtrl.text =
+            nextQty % 1 == 0 ? nextQty.toInt().toString() : nextQty.toString();
+      } else {
+        _lines.add(_PurchaseDraft(
+          product: picked,
+          qtyCtrl: TextEditingController(text: '10'),
+          costCtrl: TextEditingController(text: picked.purchaseCost.toString()),
+        ));
+      }
       _syncPaid();
     });
+    if (_lines.any((l) => l.product.id == picked.id)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          duration: const Duration(milliseconds: 1200),
+          content: Text('Updated "${picked.name}" in purchase list.'),
+        ),
+      );
+    }
   }
 
   Future<void> _save() async {

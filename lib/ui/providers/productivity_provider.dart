@@ -24,6 +24,7 @@ class ProductivityProvider extends ChangeNotifier {
   List<TaskItem> _tasks = [];
   List<AppNotification> _notifications = [];
   bool _isLoading = false;
+  int _loadEpoch = 0;
 
   List<ReminderItem> get reminders => _reminders;
   List<ReminderItem> get upcomingReminders =>
@@ -35,17 +36,35 @@ class ProductivityProvider extends ChangeNotifier {
   bool get isLoading => _isLoading;
 
   Future<void> load(String businessId, {String? noteQuery}) async {
+    final epoch = ++_loadEpoch;
     _isLoading = true;
     notifyListeners();
     try {
-      _reminders = await _repo.getReminders(businessId);
-      _notes = await _repo.getNotes(businessId, query: noteQuery);
-      _tasks = await _repo.getTasks(businessId);
-      _notifications = await _repo.getNotifications(businessId);
+      final reminders = await _repo.getReminders(businessId);
+      final notes = await _repo.getNotes(businessId, query: noteQuery);
+      final tasks = await _repo.getTasks(businessId);
+      final notifs = await _repo.getNotifications(businessId);
+      if (epoch != _loadEpoch) return;
+      _reminders = reminders;
+      _notes = notes;
+      _tasks = tasks;
+      _notifications = notifs;
     } finally {
-      _isLoading = false;
-      notifyListeners();
+      if (epoch == _loadEpoch) {
+        _isLoading = false;
+        notifyListeners();
+      }
     }
+  }
+
+  void clear() {
+    _loadEpoch++;
+    _reminders = [];
+    _notes = [];
+    _tasks = [];
+    _notifications = [];
+    _isLoading = false;
+    notifyListeners();
   }
 
   Future<void> saveReminder(ReminderItem item, {bool isNew = true}) async {

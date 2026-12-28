@@ -1,3 +1,4 @@
+import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'app.dart';
@@ -11,8 +12,27 @@ import 'ui/providers/productivity_provider.dart';
 import 'ui/providers/sync_provider.dart';
 import 'ui/providers/theme_provider.dart';
 
+void _logSafeError(String source, Object error, StackTrace? stack) {
+  // Log only error type and source without dumping sensitive financial payloads.
+  debugPrint('[BizManager][$source] ${error.runtimeType}: $error');
+  if (stack != null) {
+    debugPrint('[BizManager][$source] Stack trace top: ${stack.toString().split('\n').take(3).join(' | ')}');
+  }
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
+  // Global local error capture (no remote crash reporting backend configured).
+  FlutterError.onError = (FlutterErrorDetails details) {
+    FlutterError.presentError(details);
+    _logSafeError('FlutterError', details.exception, details.stack);
+  };
+  PlatformDispatcher.instance.onError = (Object error, StackTrace stack) {
+    _logSafeError('PlatformDispatcher', error, stack);
+    return true;
+  };
+
   await NotificationService.instance.initialize();
 
   final themeProvider = ThemeProvider();

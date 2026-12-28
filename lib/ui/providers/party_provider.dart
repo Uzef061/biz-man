@@ -15,6 +15,7 @@ class PartyProvider extends ChangeNotifier {
   double _totalCustomerDues = 0;
   double _totalSupplierDues = 0;
   bool _isLoading = false;
+  int _loadEpoch = 0;
 
   List<Customer> get customers => _customers;
   List<Supplier> get suppliers => _suppliers;
@@ -23,17 +24,35 @@ class PartyProvider extends ChangeNotifier {
   bool get isLoading => _isLoading;
 
   Future<void> load(String businessId, {String? query}) async {
+    final epoch = ++_loadEpoch;
     _isLoading = true;
     notifyListeners();
     try {
-      _customers = await _repo.getCustomers(businessId, query: query);
-      _suppliers = await _repo.getSuppliers(businessId, query: query);
-      _totalCustomerDues = await _repo.getTotalCustomerDues(businessId);
-      _totalSupplierDues = await _repo.getTotalSupplierDues(businessId);
+      final customers = await _repo.getCustomers(businessId, query: query);
+      final suppliers = await _repo.getSuppliers(businessId, query: query);
+      final custDues = await _repo.getTotalCustomerDues(businessId);
+      final supDues = await _repo.getTotalSupplierDues(businessId);
+      if (epoch != _loadEpoch) return;
+      _customers = customers;
+      _suppliers = suppliers;
+      _totalCustomerDues = custDues;
+      _totalSupplierDues = supDues;
     } finally {
-      _isLoading = false;
-      notifyListeners();
+      if (epoch == _loadEpoch) {
+        _isLoading = false;
+        notifyListeners();
+      }
     }
+  }
+
+  void clear() {
+    _loadEpoch++;
+    _customers = [];
+    _suppliers = [];
+    _totalCustomerDues = 0;
+    _totalSupplierDues = 0;
+    _isLoading = false;
+    notifyListeners();
   }
 
   Future<Customer> saveCustomer({
@@ -83,6 +102,7 @@ class PartyProvider extends ChangeNotifier {
     required String paymentMethod,
     required DateTime paymentDate,
     String description = '',
+    String? idempotencyKey,
   }) async {
     final record = await _repo.receiveCustomerPayment(
       businessId: businessId,
@@ -91,6 +111,7 @@ class PartyProvider extends ChangeNotifier {
       paymentMethod: paymentMethod,
       paymentDate: paymentDate,
       description: description,
+      idempotencyKey: idempotencyKey,
     );
     await load(businessId);
     return record;
@@ -103,6 +124,7 @@ class PartyProvider extends ChangeNotifier {
     required String paymentMethod,
     required DateTime paymentDate,
     String description = '',
+    String? idempotencyKey,
   }) async {
     final record = await _repo.makeSupplierPayment(
       businessId: businessId,
@@ -111,6 +133,7 @@ class PartyProvider extends ChangeNotifier {
       paymentMethod: paymentMethod,
       paymentDate: paymentDate,
       description: description,
+      idempotencyKey: idempotencyKey,
     );
     await load(businessId);
     return record;

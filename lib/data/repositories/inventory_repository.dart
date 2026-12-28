@@ -285,6 +285,15 @@ class InventoryRepository {
             ],
           );
         }
+        await _dbHelper.enqueueSync(
+          txn,
+          businessId: businessId,
+          entityType: 'product',
+          entityId: p.id,
+          operation: 'update',
+          payload: updated.toMap(),
+          version: updated.version,
+        );
         return;
       }
 
@@ -293,9 +302,19 @@ class InventoryRepository {
       double balanceAfter;
 
       if (stockBucket == 'damaged') {
+        if (quantityChange < 0 && p.damagedQty + quantityChange < -0.0001) {
+          throw StateError(
+            'Cannot remove ${quantityChange.abs()} ${p.unit}; only ${p.damagedQty} in damaged stock.',
+          );
+        }
         newDamaged = (p.damagedQty + quantityChange).clamp(0, double.infinity);
         balanceAfter = newDamaged;
       } else {
+        if (quantityChange < 0 && p.saleableQty + quantityChange < -0.0001) {
+          throw StateError(
+            'Cannot remove ${quantityChange.abs()} ${p.unit}; only ${p.saleableQty} in saleable stock.',
+          );
+        }
         newSaleable = (p.saleableQty + quantityChange).clamp(0, double.infinity);
         balanceAfter = newSaleable;
       }

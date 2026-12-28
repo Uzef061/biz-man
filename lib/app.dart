@@ -3,10 +3,26 @@ import 'package:provider/provider.dart';
 import 'core/theme/app_theme.dart';
 import 'ui/providers/auth_provider.dart';
 import 'ui/providers/business_provider.dart';
+import 'ui/providers/inventory_provider.dart';
+import 'ui/providers/operations_provider.dart';
+import 'ui/providers/party_provider.dart';
+import 'ui/providers/productivity_provider.dart';
+import 'ui/providers/sync_provider.dart';
 import 'ui/providers/theme_provider.dart';
 import 'ui/screens/auth/welcome_screen.dart';
 import 'ui/screens/setup/business_setup_screen.dart';
 import 'ui/screens/shell/main_shell.dart';
+
+/// Clears all account-specific in-memory providers and invalidates any
+/// in-flight async loads so previous-account data can never leak across sessions.
+void clearAccountScopedProviders(BuildContext context) {
+  context.read<BusinessProvider>().clear();
+  context.read<InventoryProvider>().clear();
+  context.read<PartyProvider>().clear();
+  context.read<OperationsProvider>().clear();
+  context.read<ProductivityProvider>().clear();
+  context.read<SyncProvider>().clear();
+}
 
 class BizManagerApp extends StatelessWidget {
   const BizManagerApp({super.key});
@@ -47,18 +63,26 @@ class _AppGateState extends State<_AppGate> {
     }
 
     if (!auth.isAuthenticated) {
-      _loadedUserId = null;
+      if (_loadedUserId != null) {
+        _loadedUserId = null;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) clearAccountScopedProviders(context);
+        });
+      }
       return const WelcomeScreen();
     }
 
     final currentUserId = auth.user!.id;
-    if (_loadedUserId != currentUserId && !biz.isLoading) {
+    if (_loadedUserId != currentUserId) {
       _loadedUserId = currentUserId;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          context.read<BusinessProvider>().loadForUser(currentUserId);
-        }
+        if (!mounted) return;
+        clearAccountScopedProviders(context);
+        context.read<BusinessProvider>().loadForUser(currentUserId);
       });
+      return const Scaffold(
+        body: Center(child: CircularProgressIndicator()),
+      );
     }
 
     if (!biz.checked || biz.isLoading) {
@@ -71,6 +95,6 @@ class _AppGateState extends State<_AppGate> {
       return const BusinessSetupScreen();
     }
 
-    return const MainShell();
+    return MainShell(key: ValueKey('${currentUserId}_${biz.businessId}'));
   }
 }

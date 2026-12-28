@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import '../../../app.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../core/widgets/app_card.dart';
 import '../../../data/services/export_service.dart';
 import '../../../data/services/preferences_service.dart';
+import '../../../domain/models/business_profile.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/business_provider.dart';
 import '../../providers/inventory_provider.dart';
@@ -46,124 +48,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _editBusinessDialog() async {
-    final bizProv = context.read<BusinessProvider>();
-    final biz = bizProv.profile;
+    final biz = context.read<BusinessProvider>().profile;
     if (biz == null) return;
-
-    final nameCtrl = TextEditingController(text: biz.name);
-    final ownerCtrl = TextEditingController(text: biz.ownerName);
-    final phoneCtrl = TextEditingController(text: biz.phone);
-    final addrCtrl = TextEditingController(text: biz.address);
-    final taxCtrl = TextEditingController(text: biz.defaultTaxPercent.toString());
-    final prefixCtrl = TextEditingController(text: biz.invoicePrefix);
-    final termsCtrl = TextEditingController(text: biz.invoiceTerms);
-    String currency = biz.currency;
-
-    final ok = await showDialog<bool>(
+    final saved = await showDialog<bool>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setD) => AlertDialog(
-          title: const Text('Business Profile & Invoice'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(
-                  controller: nameCtrl,
-                  decoration: const InputDecoration(labelText: 'Business Name'),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: ownerCtrl,
-                  decoration: const InputDecoration(labelText: 'Owner Name'),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: phoneCtrl,
-                  decoration: const InputDecoration(labelText: 'Phone'),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: addrCtrl,
-                  decoration: const InputDecoration(labelText: 'Address'),
-                ),
-                const SizedBox(height: 8),
-                DropdownButtonFormField<String>(
-                  initialValue: currency,
-                  isExpanded: true,
-                  decoration: const InputDecoration(labelText: 'Currency'),
-                  items: AppFormatters.currencySymbols.keys
-                      .map((c) => DropdownMenuItem(value: c, child: Text(c)))
-                      .toList(),
-                  onChanged: (v) {
-                    if (v != null) setD(() => currency = v);
-                  },
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: taxCtrl,
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                  decoration: const InputDecoration(labelText: 'Default Tax %'),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: prefixCtrl,
-                  decoration: const InputDecoration(labelText: 'Invoice Prefix'),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: termsCtrl,
-                  maxLines: 2,
-                  decoration: const InputDecoration(labelText: 'Invoice Footer Terms'),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-            ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Save')),
-          ],
-        ),
-      ),
+      barrierDismissible: false,
+      builder: (_) => _EditBusinessDialog(profile: biz),
     );
-
-    if (ok != true || !mounted) return;
-    await bizProv.updateProfile(
-      biz.copyWith(
-        name: nameCtrl.text.trim(),
-        ownerName: ownerCtrl.text.trim(),
-        phone: phoneCtrl.text.trim(),
-        address: addrCtrl.text.trim(),
-        currency: currency,
-        defaultTaxPercent: double.tryParse(taxCtrl.text.trim()) ?? 0,
-        invoicePrefix: prefixCtrl.text.trim().isEmpty ? 'INV' : prefixCtrl.text.trim(),
-        invoiceTerms: termsCtrl.text.trim(),
-      ),
-    );
+    if (saved == true && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Business profile updated.')),
+      );
+    }
   }
 
   Future<void> _editSyncUrl() async {
-    final sync = context.read<SyncProvider>();
-    final ctrl = TextEditingController(text: sync.baseUrl);
-    final ok = await showDialog<bool>(
+    final currentUrl = context.read<SyncProvider>().baseUrl;
+    final saved = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Cloud Sync API Endpoint'),
-        content: TextField(
-          controller: ctrl,
-          decoration: const InputDecoration(
-            labelText: 'REST API Base URL',
-            hintText: 'https://api.yourdomain.com',
-          ),
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-          ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Save')),
-        ],
-      ),
+      barrierDismissible: false,
+      builder: (_) => _EditSyncUrlDialog(initialUrl: currentUrl),
     );
-    if (ok == true) {
-      await sync.setBaseUrl(ctrl.text);
+    if (saved == true && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Sync endpoint saved.')),
+      );
     }
   }
 
@@ -417,14 +326,227 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   style: TextStyle(color: AppColors.error),
                 ),
                 onTap: () async {
+                  clearAccountScopedProviders(context);
                   await auth.signOut();
-                  if (context.mounted) {
-                    bizProv.clear();
-                  }
                 },
               ),
             ],
           ),
+        ),
+      ],
+    );
+  }
+}
+
+class _EditBusinessDialog extends StatefulWidget {
+  const _EditBusinessDialog({required this.profile});
+  final BusinessProfile profile;
+
+  @override
+  State<_EditBusinessDialog> createState() => _EditBusinessDialogState();
+}
+
+class _EditBusinessDialogState extends State<_EditBusinessDialog> {
+  late final TextEditingController _nameCtrl;
+  late final TextEditingController _ownerCtrl;
+  late final TextEditingController _phoneCtrl;
+  late final TextEditingController _addrCtrl;
+  late final TextEditingController _taxCtrl;
+  late final TextEditingController _prefixCtrl;
+  late final TextEditingController _termsCtrl;
+  late String _currency;
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    final biz = widget.profile;
+    _nameCtrl = TextEditingController(text: biz.name);
+    _ownerCtrl = TextEditingController(text: biz.ownerName);
+    _phoneCtrl = TextEditingController(text: biz.phone);
+    _addrCtrl = TextEditingController(text: biz.address);
+    _taxCtrl = TextEditingController(text: biz.defaultTaxPercent.toString());
+    _prefixCtrl = TextEditingController(text: biz.invoicePrefix);
+    _termsCtrl = TextEditingController(text: biz.invoiceTerms);
+    _currency = biz.currency;
+  }
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _ownerCtrl.dispose();
+    _phoneCtrl.dispose();
+    _addrCtrl.dispose();
+    _taxCtrl.dispose();
+    _prefixCtrl.dispose();
+    _termsCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_saving) return;
+    if (_nameCtrl.text.trim().isEmpty) {
+      setState(() => _error = 'Business name is required.');
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await context.read<BusinessProvider>().updateProfile(
+            widget.profile.copyWith(
+              name: _nameCtrl.text.trim(),
+              ownerName: _ownerCtrl.text.trim(),
+              phone: _phoneCtrl.text.trim(),
+              address: _addrCtrl.text.trim(),
+              currency: _currency,
+              defaultTaxPercent: double.tryParse(_taxCtrl.text.trim()) ?? 0,
+              invoicePrefix: _prefixCtrl.text.trim().isEmpty
+                  ? 'INV'
+                  : _prefixCtrl.text.trim(),
+              invoiceTerms: _termsCtrl.text.trim(),
+            ),
+          );
+      if (mounted) Navigator.pop(context, true);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = 'Failed to update profile: $e';
+          _saving = false;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Business Profile & Invoice'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(controller: _nameCtrl, enabled: !_saving, decoration: const InputDecoration(labelText: 'Business Name')),
+            const SizedBox(height: 8),
+            TextField(controller: _ownerCtrl, enabled: !_saving, decoration: const InputDecoration(labelText: 'Owner Name')),
+            const SizedBox(height: 8),
+            TextField(controller: _phoneCtrl, enabled: !_saving, decoration: const InputDecoration(labelText: 'Phone')),
+            const SizedBox(height: 8),
+            TextField(controller: _addrCtrl, enabled: !_saving, decoration: const InputDecoration(labelText: 'Address')),
+            const SizedBox(height: 8),
+            DropdownButtonFormField<String>(
+              initialValue: _currency,
+              isExpanded: true,
+              decoration: const InputDecoration(labelText: 'Currency'),
+              items: AppFormatters.currencySymbols.keys
+                  .map((c) => DropdownMenuItem(value: c, child: Text(c)))
+                  .toList(),
+              onChanged: _saving
+                  ? null
+                  : (v) {
+                      if (v != null) setState(() => _currency = v);
+                    },
+            ),
+            const SizedBox(height: 8),
+            TextField(controller: _taxCtrl, enabled: !_saving, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: 'Default Tax %')),
+            const SizedBox(height: 8),
+            TextField(controller: _prefixCtrl, enabled: !_saving, decoration: const InputDecoration(labelText: 'Invoice Prefix')),
+            const SizedBox(height: 8),
+            TextField(controller: _termsCtrl, enabled: !_saving, maxLines: 2, decoration: const InputDecoration(labelText: 'Invoice Footer Terms')),
+            if (_error != null) ...[
+              const SizedBox(height: 8),
+              Text(_error!, style: const TextStyle(color: AppColors.error, fontSize: 12)),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: _saving ? null : () => Navigator.pop(context, false), child: const Text('Cancel')),
+        ElevatedButton(
+          onPressed: _saving ? null : _submit,
+          child: _saving
+              ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+              : const Text('Save'),
+        ),
+      ],
+    );
+  }
+}
+
+class _EditSyncUrlDialog extends StatefulWidget {
+  const _EditSyncUrlDialog({required this.initialUrl});
+  final String initialUrl;
+
+  @override
+  State<_EditSyncUrlDialog> createState() => _EditSyncUrlDialogState();
+}
+
+class _EditSyncUrlDialogState extends State<_EditSyncUrlDialog> {
+  late final TextEditingController _ctrl;
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = TextEditingController(text: widget.initialUrl);
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_saving) return;
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await context.read<SyncProvider>().setBaseUrl(_ctrl.text);
+      if (mounted) Navigator.pop(context, true);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = 'Failed to save endpoint: $e';
+          _saving = false;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Cloud Sync API Endpoint'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          TextField(
+            controller: _ctrl,
+            enabled: !_saving,
+            decoration: const InputDecoration(
+              labelText: 'REST API Base URL',
+              hintText: 'https://api.yourdomain.com',
+            ),
+          ),
+          if (_error != null) ...[
+            const SizedBox(height: 8),
+            Text(_error!, style: const TextStyle(color: AppColors.error, fontSize: 12)),
+          ],
+        ],
+      ),
+      actions: [
+        TextButton(onPressed: _saving ? null : () => Navigator.pop(context, false), child: const Text('Cancel')),
+        ElevatedButton(
+          onPressed: _saving ? null : _submit,
+          child: _saving
+              ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+              : const Text('Save'),
         ),
       ],
     );

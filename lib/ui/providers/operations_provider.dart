@@ -34,6 +34,7 @@ class OperationsProvider extends ChangeNotifier {
   ProfitAndLossReport? _pnlAll;
   CashFlowSummary? _cashFlow;
   bool _isLoading = false;
+  int _loadEpoch = 0;
 
   List<Sale> get sales => _sales;
   List<Purchase> get purchases => _purchases;
@@ -72,6 +73,7 @@ class OperationsProvider extends ChangeNotifier {
   }
 
   Future<void> loadAll(String businessId) async {
+    final epoch = ++_loadEpoch;
     _isLoading = true;
     notifyListeners();
     try {
@@ -79,26 +81,60 @@ class OperationsProvider extends ChangeNotifier {
       final todayStart = AppFormatters.startOfDay(now);
       final todayEnd = AppFormatters.endOfDay(now);
 
-      _sales = await _txRepo.getSales(businessId);
-      _purchases = await _txRepo.getPurchases(businessId);
-      _salesReturns = await _txRepo.getSalesReturns(businessId);
-      _purchaseReturns = await _txRepo.getPurchaseReturns(businessId);
-      _expenses = await _txRepo.getExpenses(businessId);
-      _payments = await _txRepo.getPayments(businessId);
-      _accounts = await _accRepo.getAccounts(businessId);
-      _cashInHand = await _accRepo.getAccountBalance(businessId, SeedAccounts.cash);
-      _bankBalance = await _accRepo.getAccountBalance(businessId, SeedAccounts.bank);
-      _pnlToday = await _accRepo.getProfitAndLoss(
+      final sales = await _txRepo.getSales(businessId);
+      final purchases = await _txRepo.getPurchases(businessId);
+      final salesReturns = await _txRepo.getSalesReturns(businessId);
+      final purchaseReturns = await _txRepo.getPurchaseReturns(businessId);
+      final expenses = await _txRepo.getExpenses(businessId);
+      final payments = await _txRepo.getPayments(businessId);
+      final accounts = await _accRepo.getAccounts(businessId);
+      final cashInHand = await _accRepo.getAccountBalance(businessId, SeedAccounts.cash);
+      final bankBalance = await _accRepo.getAccountBalance(businessId, SeedAccounts.bank);
+      final pnlToday = await _accRepo.getProfitAndLoss(
         businessId,
         from: todayStart,
         to: todayEnd,
       );
-      _pnlAll = await _accRepo.getProfitAndLoss(businessId);
-      _cashFlow = await _accRepo.getCashFlowSummary(businessId);
+      final pnlAll = await _accRepo.getProfitAndLoss(businessId);
+      final cashFlow = await _accRepo.getCashFlowSummary(businessId);
+      if (epoch != _loadEpoch) return;
+
+      _sales = sales;
+      _purchases = purchases;
+      _salesReturns = salesReturns;
+      _purchaseReturns = purchaseReturns;
+      _expenses = expenses;
+      _payments = payments;
+      _accounts = accounts;
+      _cashInHand = cashInHand;
+      _bankBalance = bankBalance;
+      _pnlToday = pnlToday;
+      _pnlAll = pnlAll;
+      _cashFlow = cashFlow;
     } finally {
-      _isLoading = false;
-      notifyListeners();
+      if (epoch == _loadEpoch) {
+        _isLoading = false;
+        notifyListeners();
+      }
     }
+  }
+
+  void clear() {
+    _loadEpoch++;
+    _sales = [];
+    _purchases = [];
+    _salesReturns = [];
+    _purchaseReturns = [];
+    _expenses = [];
+    _payments = [];
+    _accounts = [];
+    _cashInHand = 0;
+    _bankBalance = 0;
+    _pnlToday = null;
+    _pnlAll = null;
+    _cashFlow = null;
+    _isLoading = false;
+    notifyListeners();
   }
 
   Future<Sale> recordSale({
@@ -175,6 +211,7 @@ class OperationsProvider extends ChangeNotifier {
     required List<SalesReturnLineDraft> items,
     required String refundMethod,
     String reason = '',
+    String? idempotencyKey,
   }) async {
     final ret = await _txRepo.recordSalesReturn(
       businessId: businessId,
@@ -182,6 +219,7 @@ class OperationsProvider extends ChangeNotifier {
       items: items,
       refundMethod: refundMethod,
       reason: reason,
+      idempotencyKey: idempotencyKey,
     );
     await loadAll(businessId);
     return ret;
@@ -193,6 +231,7 @@ class OperationsProvider extends ChangeNotifier {
     required List<PurchaseReturnLineDraft> items,
     required String refundMethod,
     String reason = '',
+    String? idempotencyKey,
   }) async {
     final ret = await _txRepo.recordPurchaseReturn(
       businessId: businessId,
@@ -200,6 +239,7 @@ class OperationsProvider extends ChangeNotifier {
       items: items,
       refundMethod: refundMethod,
       reason: reason,
+      idempotencyKey: idempotencyKey,
     );
     await loadAll(businessId);
     return ret;
@@ -212,6 +252,7 @@ class OperationsProvider extends ChangeNotifier {
     required DateTime expenseDate,
     required String paymentMethod,
     String description = '',
+    String? idempotencyKey,
   }) async {
     final exp = await _txRepo.recordExpense(
       businessId: businessId,
@@ -220,6 +261,7 @@ class OperationsProvider extends ChangeNotifier {
       expenseDate: expenseDate,
       paymentMethod: paymentMethod,
       description: description,
+      idempotencyKey: idempotencyKey,
     );
     await loadAll(businessId);
     return exp;
@@ -235,6 +277,7 @@ class OperationsProvider extends ChangeNotifier {
     required String cashFlowCategory,
     String paymentMethod = 'cash',
     String description = '',
+    String? idempotencyKey,
   }) async {
     await _txRepo.recordCashFlowEntry(
       businessId: businessId,
@@ -246,6 +289,7 @@ class OperationsProvider extends ChangeNotifier {
       cashFlowCategory: cashFlowCategory,
       paymentMethod: paymentMethod,
       description: description,
+      idempotencyKey: idempotencyKey,
     );
     await loadAll(businessId);
   }
@@ -257,6 +301,7 @@ class OperationsProvider extends ChangeNotifier {
     required String debitAccountCode,
     required String creditAccountCode,
     required double amount,
+    String? idempotencyKey,
   }) async {
     await _accRepo.postManualJournalEntry(
       businessId: businessId,
@@ -265,6 +310,7 @@ class OperationsProvider extends ChangeNotifier {
       debitAccountCode: debitAccountCode,
       creditAccountCode: creditAccountCode,
       amount: amount,
+      idempotencyKey: idempotencyKey,
     );
     await loadAll(businessId);
   }

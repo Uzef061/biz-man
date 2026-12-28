@@ -2,12 +2,14 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/formatters.dart';
+import '../../../core/utils/id_generator.dart';
 import '../../../core/widgets/app_card.dart';
 import '../../../core/widgets/metric_card.dart';
 import '../../../core/widgets/section_header.dart';
 import '../../../data/database/seed_accounts.dart';
 import '../../providers/business_provider.dart';
 import '../../providers/operations_provider.dart';
+import '../../providers/sync_provider.dart';
 
 class CashFlowScreen extends StatefulWidget {
   const CashFlowScreen({super.key});
@@ -20,136 +22,18 @@ class _CashFlowScreenState extends State<CashFlowScreen> {
   String _categoryFilter = 'All';
 
   Future<void> _showEntryDialog() async {
-    String mode = 'cash_to_bank';
-    final amountCtrl = TextEditingController();
-    final descCtrl = TextEditingController();
-
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setD) => AlertDialog(
-          title: const Text('Cash Flow Action'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              DropdownButtonFormField<String>(
-                initialValue: mode,
-                isExpanded: true,
-                decoration: const InputDecoration(labelText: 'Type'),
-                items: const [
-                  DropdownMenuItem(
-                    value: 'cash_to_bank',
-                    child: Text('Transfer: Cash → Bank'),
-                  ),
-                  DropdownMenuItem(
-                    value: 'bank_to_cash',
-                    child: Text('Transfer: Bank → Cash'),
-                  ),
-                  DropdownMenuItem(
-                    value: 'buy_asset',
-                    child: Text('Investing: Buy Equipment'),
-                  ),
-                  DropdownMenuItem(
-                    value: 'capital_in',
-                    child: Text('Financing: Owner Capital In'),
-                  ),
-                  DropdownMenuItem(
-                    value: 'drawings',
-                    child: Text('Financing: Owner Drawings'),
-                  ),
-                  DropdownMenuItem(
-                    value: 'loan_in',
-                    child: Text('Financing: Loan Received'),
-                  ),
-                ],
-                onChanged: (v) {
-                  if (v != null) setD(() => mode = v);
-                },
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: amountCtrl,
-                keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                decoration: const InputDecoration(labelText: 'Amount *'),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: descCtrl,
-                decoration: const InputDecoration(labelText: 'Description'),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-            ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Save')),
-          ],
-        ),
-      ),
-    );
-
-    if (ok != true || !mounted) return;
-    final amt = double.tryParse(amountCtrl.text.trim()) ?? 0;
-    if (amt <= 0) return;
-
     final bizId = context.read<BusinessProvider>().businessId;
     if (bizId == null) return;
-
-    String type = 'transfer';
-    String fromAcc = SeedAccounts.cash;
-    String toAcc = SeedAccounts.bank;
-    String cfCat = 'operating';
-    String payMethod = 'cash';
-
-    switch (mode) {
-      case 'cash_to_bank':
-        fromAcc = SeedAccounts.cash;
-        toAcc = SeedAccounts.bank;
-        break;
-      case 'bank_to_cash':
-        fromAcc = SeedAccounts.bank;
-        toAcc = SeedAccounts.cash;
-        payMethod = 'bank';
-        break;
-      case 'buy_asset':
-        type = 'investing';
-        cfCat = 'investing';
-        fromAcc = SeedAccounts.bank;
-        toAcc = SeedAccounts.fixedAssets;
-        payMethod = 'bank';
-        break;
-      case 'capital_in':
-        type = 'financing';
-        cfCat = 'financing';
-        fromAcc = SeedAccounts.ownerCapital;
-        toAcc = SeedAccounts.bank;
-        payMethod = 'bank';
-        break;
-      case 'drawings':
-        type = 'financing';
-        cfCat = 'financing';
-        fromAcc = SeedAccounts.cash;
-        toAcc = SeedAccounts.ownerDrawings;
-        break;
-      case 'loan_in':
-        type = 'financing';
-        cfCat = 'financing';
-        fromAcc = SeedAccounts.loansPayable;
-        toAcc = SeedAccounts.bank;
-        payMethod = 'bank';
-        break;
+    final saved = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _CashFlowEntryDialog(businessId: bizId),
+    );
+    if (saved == true && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Cash flow entry recorded.')),
+      );
     }
-
-    await context.read<OperationsProvider>().recordCashFlowEntry(
-          businessId: bizId,
-          type: type,
-          amount: amt,
-          date: DateTime.now(),
-          fromAccountCode: fromAcc,
-          toAccountCode: toAcc,
-          cashFlowCategory: cfCat,
-          paymentMethod: payMethod,
-          description: descCtrl.text.trim(),
-        );
   }
 
   @override
@@ -326,6 +210,182 @@ class _CfRow extends StatelessWidget {
             fontWeight: bold ? FontWeight.w800 : FontWeight.w700,
             color: positive ? AppColors.success : AppColors.error,
           ),
+        ),
+      ],
+    );
+  }
+}
+
+class _CashFlowEntryDialog extends StatefulWidget {
+  const _CashFlowEntryDialog({required this.businessId});
+  final String businessId;
+
+  @override
+  State<_CashFlowEntryDialog> createState() => _CashFlowEntryDialogState();
+}
+
+class _CashFlowEntryDialogState extends State<_CashFlowEntryDialog> {
+  final _amountCtrl = TextEditingController();
+  final _descCtrl = TextEditingController();
+  final String _idempotencyKey = IdGenerator.newId();
+  String _mode = 'cash_to_bank';
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _amountCtrl.dispose();
+    _descCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_saving) return;
+    final amt = double.tryParse(_amountCtrl.text.trim()) ?? 0;
+    if (amt <= 0) {
+      setState(() => _error = 'Enter a positive amount.');
+      return;
+    }
+
+    String type = 'transfer';
+    String fromAcc = SeedAccounts.cash;
+    String toAcc = SeedAccounts.bank;
+    String cfCat = 'operating';
+    String payMethod = 'cash';
+
+    switch (_mode) {
+      case 'cash_to_bank':
+        fromAcc = SeedAccounts.cash;
+        toAcc = SeedAccounts.bank;
+        break;
+      case 'bank_to_cash':
+        fromAcc = SeedAccounts.bank;
+        toAcc = SeedAccounts.cash;
+        payMethod = 'bank';
+        break;
+      case 'buy_asset':
+        type = 'investing';
+        cfCat = 'investing';
+        fromAcc = SeedAccounts.bank;
+        toAcc = SeedAccounts.fixedAssets;
+        payMethod = 'bank';
+        break;
+      case 'capital_in':
+        type = 'financing';
+        cfCat = 'financing';
+        fromAcc = SeedAccounts.ownerCapital;
+        toAcc = SeedAccounts.bank;
+        payMethod = 'bank';
+        break;
+      case 'drawings':
+        type = 'financing';
+        cfCat = 'financing';
+        fromAcc = SeedAccounts.cash;
+        toAcc = SeedAccounts.ownerDrawings;
+        break;
+      case 'loan_in':
+        type = 'financing';
+        cfCat = 'financing';
+        fromAcc = SeedAccounts.loansPayable;
+        toAcc = SeedAccounts.bank;
+        payMethod = 'bank';
+        break;
+    }
+
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      final ops = context.read<OperationsProvider>();
+      final sync = context.read<SyncProvider>();
+      await ops.recordCashFlowEntry(
+        businessId: widget.businessId,
+        type: type,
+        amount: amt,
+        date: DateTime.now(),
+        fromAccountCode: fromAcc,
+        toAccountCode: toAcc,
+        cashFlowCategory: cfCat,
+        paymentMethod: payMethod,
+        description: _descCtrl.text.trim(),
+        idempotencyKey: _idempotencyKey,
+      );
+      await sync.refresh(widget.businessId);
+      if (mounted) Navigator.pop(context, true);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = 'Failed to save entry: $e';
+          _saving = false;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Cash Flow Action'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            DropdownButtonFormField<String>(
+              initialValue: _mode,
+              isExpanded: true,
+              decoration: const InputDecoration(labelText: 'Type'),
+              items: const [
+                DropdownMenuItem(value: 'cash_to_bank', child: Text('Transfer: Cash → Bank')),
+                DropdownMenuItem(value: 'bank_to_cash', child: Text('Transfer: Bank → Cash')),
+                DropdownMenuItem(value: 'buy_asset', child: Text('Investing: Buy Equipment')),
+                DropdownMenuItem(value: 'capital_in', child: Text('Financing: Owner Capital In')),
+                DropdownMenuItem(value: 'drawings', child: Text('Financing: Owner Drawings')),
+                DropdownMenuItem(value: 'loan_in', child: Text('Financing: Loan Received')),
+              ],
+              onChanged: _saving
+                  ? null
+                  : (v) {
+                      if (v != null) setState(() => _mode = v);
+                    },
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _amountCtrl,
+              enabled: !_saving,
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              decoration: const InputDecoration(labelText: 'Amount *'),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _descCtrl,
+              enabled: !_saving,
+              decoration: const InputDecoration(labelText: 'Description'),
+            ),
+            if (_error != null) ...[
+              const SizedBox(height: 10),
+              Text(
+                _error!,
+                style: const TextStyle(color: AppColors.error, fontSize: 12),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _saving ? null : () => Navigator.pop(context, false),
+          child: const Text('Cancel'),
+        ),
+        ElevatedButton(
+          onPressed: _saving ? null : _submit,
+          child: _saving
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                )
+              : const Text('Save'),
         ),
       ],
     );

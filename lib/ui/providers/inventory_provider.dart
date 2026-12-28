@@ -12,6 +12,7 @@ class InventoryProvider extends ChangeNotifier {
   List<Product> _lowStockProducts = [];
   double _totalValue = 0;
   bool _isLoading = false;
+  int _loadEpoch = 0;
 
   List<Product> get products => _products;
   List<Product> get lowStockProducts => _lowStockProducts;
@@ -24,21 +25,37 @@ class InventoryProvider extends ChangeNotifier {
     String? category,
     bool lowStockOnly = false,
   }) async {
+    final epoch = ++_loadEpoch;
     _isLoading = true;
     notifyListeners();
     try {
-      _products = await _repo.getProducts(
+      final products = await _repo.getProducts(
         businessId,
         query: query,
         category: category,
         lowStockOnly: lowStockOnly,
       );
-      _lowStockProducts = await _repo.getLowStockProducts(businessId);
-      _totalValue = await _repo.getTotalInventoryValue(businessId);
+      final lowStock = await _repo.getLowStockProducts(businessId);
+      final totalVal = await _repo.getTotalInventoryValue(businessId);
+      if (epoch != _loadEpoch) return;
+      _products = products;
+      _lowStockProducts = lowStock;
+      _totalValue = totalVal;
     } finally {
-      _isLoading = false;
-      notifyListeners();
+      if (epoch == _loadEpoch) {
+        _isLoading = false;
+        notifyListeners();
+      }
     }
+  }
+
+  void clear() {
+    _loadEpoch++;
+    _products = [];
+    _lowStockProducts = [];
+    _totalValue = 0;
+    _isLoading = false;
+    notifyListeners();
   }
 
   Future<Product> addProduct({
