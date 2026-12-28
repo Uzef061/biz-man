@@ -86,6 +86,7 @@ class _MainShellState extends State<MainShell> with SingleTickerProviderStateMix
       prod.load(bizId),
       sync.refresh(bizId),
     ]);
+    await prod.syncScheduledReminders(bizId);
     await prod.refreshSmartAlerts(
       businessId: bizId,
       lowStockProducts: inv.lowStockProducts,

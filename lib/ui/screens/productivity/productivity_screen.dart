@@ -6,6 +6,7 @@ import '../../../core/utils/id_generator.dart';
 import '../../../core/widgets/app_card.dart';
 import '../../../core/widgets/empty_state.dart';
 import '../../../core/widgets/search_filter_bar.dart';
+import '../../../data/services/notification_service.dart';
 import '../../../domain/models/productivity.dart';
 import '../../providers/business_provider.dart';
 import '../../providers/productivity_provider.dart';
@@ -22,11 +23,88 @@ class _ProductivityScreenState extends State<ProductivityScreen>
   late final TabController _tabCtrl;
   final _noteSearchCtrl = TextEditingController();
   final _taskCtrl = TextEditingController();
+  bool? _notifPermissionGranted;
+  bool? _exactAlarmGranted;
+  bool _testingNotif = false;
 
   @override
   void initState() {
     super.initState();
     _tabCtrl = TabController(length: 3, vsync: this);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _refreshNotifStatus());
+  }
+
+  Future<void> _refreshNotifStatus() async {
+    final prod = context.read<ProductivityProvider>();
+    final hasNotif = await prod.hasNotificationPermission();
+    final hasExact = hasNotif ? await prod.hasExactAlarmPermission() : false;
+    if (mounted) {
+      setState(() {
+        _notifPermissionGranted = hasNotif;
+        _exactAlarmGranted = hasExact;
+      });
+    }
+  }
+
+  void _showScheduleSnackBar(ScheduleResult result, {String? prefix}) {
+    if (!mounted) return;
+    final text = prefix == null ? result.message : '$prefix ${result.message}';
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(text),
+        backgroundColor: result.status == ScheduleStatus.failed
+            ? AppColors.error
+            : null,
+        action: result.needsPermission
+            ? SnackBarAction(
+                label: 'Settings',
+                onPressed: () {
+                  context.read<ProductivityProvider>().openNotificationSettings();
+                },
+              )
+            : null,
+      ),
+    );
+  }
+
+  Future<void> _sendTestNotification() async {
+    if (_testingNotif) return;
+    setState(() => _testingNotif = true);
+    try {
+      final prod = context.read<ProductivityProvider>();
+      final result = await prod.sendTestNotification();
+      await _refreshNotifStatus();
+      if (!mounted) return;
+      if (result.isScheduled && result.scheduledAt != null) {
+        _showScheduleSnackBar(
+          result,
+          prefix: 'Test scheduled for ${AppFormatters.dateTime(result.scheduledAt!)}.',
+        );
+      } else {
+        _showScheduleSnackBar(result);
+      }
+    } finally {
+      if (mounted) setState(() => _testingNotif = false);
+    }
+  }
+
+  Future<void> _enableNotifications() async {
+    final prod = context.read<ProductivityProvider>();
+    final granted = await prod.requestNotificationPermission();
+    await _refreshNotifStatus();
+    if (!mounted) return;
+    if (!granted) {
+      _showScheduleSnackBar(
+        const ScheduleResult(
+          status: ScheduleStatus.permissionDenied,
+          message: 'Please enable Notifications for BizManager in Android Settings.',
+        ),
+      );
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Notifications enabled.')),
+      );
+    }
   }
 
   @override
@@ -40,14 +118,16 @@ class _ProductivityScreenState extends State<ProductivityScreen>
   Future<void> _showReminderDialog({ReminderItem? existing}) async {
     final bizId = context.read<BusinessProvider>().businessId;
     if (bizId == null) return;
-    final saved = await showDialog<bool>(
+    final result = await showDialog<ScheduleResult>(
       context: context,
       barrierDismissible: false,
       builder: (_) => _ReminderFormDialog(businessId: bizId, existing: existing),
     );
-    if (saved == true && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(existing == null ? 'Reminder created.' : 'Reminder updated.')),
+    if (result != null && mounted) {
+      await _refreshNotifStatus();
+      _showScheduleSnackBar(
+        result,
+        prefix: existing == null ? 'Reminder saved.' : 'Reminder updated.',
       );
     }
   }
@@ -110,82 +190,153 @@ class _ProductivityScreenState extends State<ProductivityScreen>
               controller: _tabCtrl,
               children: [
                 // Reminders
-                prod.reminders.isEmpty
-                    ? EmptyState(
-                        icon: Icons.alarm_add_outlined,
-                        title: 'No reminders yet',
-                        subtitle:
-                            'Schedule offline reminders for dues, rent, restocking, and follow-ups.',
-                        actionLabel: 'Add Reminder',
-                        onAction: () => _showReminderDialog(),
-                      )
-                    : ListView.separated(
-                        padding: const EdgeInsets.fromLTRB(16, 12, 16, 88),
-                        itemCount: prod.reminders.length,
-                        separatorBuilder: (_, _) => const SizedBox(height: 8),
-                        itemBuilder: (_, i) {
-                          final r = prod.reminders[i];
-                          return AppCard(
-                            child: ListTile(
-                              contentPadding: EdgeInsets.zero,
-                              leading: Checkbox(
-                                value: r.isCompleted,
-                                onChanged: (_) async {
-                                  final next = await prod.toggleReminder(bizId, r);
-                                  if (!context.mounted) return;
-                                  if (next != null) {
-                                    ScaffoldMessenger.of(context).showSnackBar(
-                                      SnackBar(
-                                        content: Text(
-                                          'Completed. Next scheduled for ${AppFormatters.dateTime(next.dueAt)}.',
-                                        ),
-                                      ),
-                                    );
-                                  }
-                                },
-                              ),
-                              title: Text(
-                                r.title,
-                                style: TextStyle(
-                                  fontWeight: FontWeight.w700,
-                                  decoration: r.isCompleted
-                                      ? TextDecoration.lineThrough
-                                      : null,
-                                ),
-                              ),
-                              subtitle: Text(
-                                '${AppFormatters.dateTime(r.dueAt)} • ${r.category}'
-                                '${r.isRepeating ? ' • Repeats ${r.repeatFrequency}' : ''}'
-                                '${r.priority == 'high' ? ' • HIGH' : ''}',
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  color: r.isOverdue ? AppColors.error : null,
-                                ),
-                              ),
-                              trailing: PopupMenuButton<String>(
-                                onSelected: (v) {
-                                  if (v == 'postpone') {
-                                    prod.postponeReminder(
-                                      bizId,
-                                      r,
-                                      r.dueAt.add(const Duration(days: 1)),
-                                    );
-                                  } else if (v == 'edit') {
-                                    _showReminderDialog(existing: r);
-                                  } else if (v == 'delete') {
-                                    prod.deleteReminder(bizId, r.id);
-                                  }
-                                },
-                                itemBuilder: (_) => const [
-                                  PopupMenuItem(value: 'postpone', child: Text('Postpone +1 day')),
-                                  PopupMenuItem(value: 'edit', child: Text('Edit')),
-                                  PopupMenuItem(value: 'delete', child: Text('Delete')),
-                                ],
+                Column(
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+                      child: AppCard(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        child: Row(
+                          children: [
+                            Icon(
+                              _notifPermissionGranted == false
+                                  ? Icons.notifications_off_outlined
+                                  : _exactAlarmGranted == false
+                                      ? Icons.schedule_outlined
+                                      : Icons.notifications_active_outlined,
+                              size: 18,
+                              color: _notifPermissionGranted == false
+                                  ? AppColors.error
+                                  : _exactAlarmGranted == false
+                                      ? AppColors.warning
+                                      : AppColors.success,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                _notifPermissionGranted == false
+                                    ? 'Notifications blocked — enable in Settings'
+                                    : _exactAlarmGranted == false
+                                        ? 'Reminders active (inexact mode)'
+                                        : 'Reminder alarms ready',
+                                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
                               ),
                             ),
-                          );
-                        },
+                            if (_notifPermissionGranted == false)
+                              TextButton(
+                                onPressed: _enableNotifications,
+                                child: const Text('Enable'),
+                              )
+                            else
+                              OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                  minimumSize: Size.zero,
+                                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                ),
+                                onPressed: _testingNotif ? null : _sendTestNotification,
+                                icon: _testingNotif
+                                    ? const SizedBox(
+                                        width: 12,
+                                        height: 12,
+                                        child: CircularProgressIndicator(strokeWidth: 2),
+                                      )
+                                    : const Icon(Icons.notifications_outlined, size: 15),
+                                label: const Text('Test 1m', style: TextStyle(fontSize: 12)),
+                              ),
+                          ],
+                        ),
                       ),
+                    ),
+                    Expanded(
+                      child: prod.reminders.isEmpty
+                          ? EmptyState(
+                              icon: Icons.alarm_add_outlined,
+                              title: 'No reminders yet',
+                              subtitle:
+                                  'Schedule offline reminders for dues, rent, restocking, and follow-ups.',
+                              actionLabel: 'Add Reminder',
+                              onAction: () => _showReminderDialog(),
+                            )
+                          : ListView.separated(
+                              padding: const EdgeInsets.fromLTRB(16, 8, 16, 88),
+                              itemCount: prod.reminders.length,
+                              separatorBuilder: (_, _) => const SizedBox(height: 8),
+                              itemBuilder: (_, i) {
+                                final r = prod.reminders[i];
+                                return AppCard(
+                                  child: ListTile(
+                                    contentPadding: EdgeInsets.zero,
+                                    leading: Checkbox(
+                                      value: r.isCompleted,
+                                      onChanged: (_) async {
+                                        final outcome = await prod.toggleReminder(bizId, r);
+                                        if (!context.mounted) return;
+                                        if (outcome.nextReminder != null) {
+                                          final res = outcome.scheduleResult;
+                                          final prefix =
+                                              'Completed. Next scheduled for ${AppFormatters.dateTime(outcome.nextReminder!.dueAt)}.';
+                                          if (res != null) {
+                                            _showScheduleSnackBar(res, prefix: prefix);
+                                          } else {
+                                            ScaffoldMessenger.of(context).showSnackBar(
+                                              SnackBar(content: Text(prefix)),
+                                            );
+                                          }
+                                        }
+                                      },
+                                    ),
+                                    title: Text(
+                                      r.title,
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.w700,
+                                        decoration: r.isCompleted
+                                            ? TextDecoration.lineThrough
+                                            : null,
+                                      ),
+                                    ),
+                                    subtitle: Text(
+                                      '${AppFormatters.dateTime(r.dueAt)} • ${r.category}'
+                                      '${r.isRepeating ? ' • Repeats ${r.repeatFrequency}' : ''}'
+                                      '${r.priority == 'high' ? ' • HIGH' : ''}',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: r.isOverdue ? AppColors.error : null,
+                                      ),
+                                    ),
+                                    trailing: PopupMenuButton<String>(
+                                      onSelected: (v) async {
+                                        if (v == 'postpone') {
+                                          final nextBase = r.dueAt.isBefore(DateTime.now())
+                                              ? DateTime.now()
+                                              : r.dueAt;
+                                          final res = await prod.postponeReminder(
+                                            bizId,
+                                            r,
+                                            nextBase.add(const Duration(days: 1)),
+                                          );
+                                          if (mounted) {
+                                            _showScheduleSnackBar(res, prefix: 'Postponed.');
+                                          }
+                                        } else if (v == 'edit') {
+                                          _showReminderDialog(existing: r);
+                                        } else if (v == 'delete') {
+                                          await prod.deleteReminder(bizId, r.id);
+                                        }
+                                      },
+                                      itemBuilder: (_) => const [
+                                        PopupMenuItem(value: 'postpone', child: Text('Postpone +1 day')),
+                                        PopupMenuItem(value: 'edit', child: Text('Edit')),
+                                        PopupMenuItem(value: 'delete', child: Text('Delete')),
+                                      ],
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                    ),
+                  ],
+                ),
 
                 // Notes
                 Column(
@@ -394,6 +545,10 @@ class _ReminderFormDialogState extends State<_ReminderFormDialog> {
       setState(() => _error = 'Title is required.');
       return;
     }
+    if (_repeat == 'none' && !_dueAt.isAfter(DateTime.now())) {
+      setState(() => _error = 'Choose a future date and time for a one-time reminder.');
+      return;
+    }
     setState(() {
       _saving = true;
       _error = null;
@@ -413,8 +568,10 @@ class _ReminderFormDialogState extends State<_ReminderFormDialog> {
         createdAt: widget.existing?.createdAt ?? now,
         updatedAt: now,
       );
-      await context.read<ProductivityProvider>().saveReminder(item, isNew: widget.existing == null);
-      if (mounted) Navigator.pop(context, true);
+      final result = await context
+          .read<ProductivityProvider>()
+          .saveReminder(item, isNew: widget.existing == null);
+      if (mounted) Navigator.pop(context, result);
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -491,10 +648,12 @@ class _ReminderFormDialogState extends State<_ReminderFormDialog> {
               onPressed: _saving
                   ? null
                   : () async {
+                      final firstDate = DateTime.now().subtract(const Duration(days: 1));
+                      final safeInitial = _dueAt.isBefore(firstDate) ? DateTime.now() : _dueAt;
                       final d = await showDatePicker(
                         context: context,
-                        initialDate: _dueAt,
-                        firstDate: DateTime.now().subtract(const Duration(days: 1)),
+                        initialDate: safeInitial,
+                        firstDate: firstDate,
                         lastDate: DateTime.now().add(const Duration(days: 730)),
                       );
                       if (d == null || !context.mounted) return;
@@ -516,7 +675,7 @@ class _ReminderFormDialogState extends State<_ReminderFormDialog> {
         ),
       ),
       actions: [
-        TextButton(onPressed: _saving ? null : () => Navigator.pop(context, false), child: const Text('Cancel')),
+        TextButton(onPressed: _saving ? null : () => Navigator.pop(context), child: const Text('Cancel')),
         ElevatedButton(
           onPressed: _saving ? null : _submit,
           child: _saving
@@ -624,7 +783,7 @@ class _NoteFormDialogState extends State<_NoteFormDialog> {
         ),
       ),
       actions: [
-        TextButton(onPressed: _saving ? null : () => Navigator.pop(context, false), child: const Text('Cancel')),
+        TextButton(onPressed: _saving ? null : () => Navigator.pop(context), child: const Text('Cancel')),
         ElevatedButton(
           onPressed: _saving ? null : _submit,
           child: _saving
@@ -698,7 +857,7 @@ class _AddTaskDialogState extends State<_AddTaskDialog> {
         ],
       ),
       actions: [
-        TextButton(onPressed: _saving ? null : () => Navigator.pop(context, false), child: const Text('Cancel')),
+        TextButton(onPressed: _saving ? null : () => Navigator.pop(context), child: const Text('Cancel')),
         ElevatedButton(
           onPressed: _saving ? null : _submit,
           child: _saving
