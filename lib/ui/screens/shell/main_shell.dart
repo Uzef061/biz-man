@@ -337,37 +337,68 @@ class _MainShellState extends State<MainShell> with SingleTickerProviderStateMix
           child: _buildBody(),
         ),
       ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _selectedIndex < 5 ? _selectedIndex : 0,
-        onDestinationSelected: _navigateTo,
-        destinations: const [
-          NavigationDestination(
-            icon: Icon(Icons.dashboard_outlined),
-            selectedIcon: Icon(Icons.dashboard_rounded),
-            label: 'Home',
+      bottomNavigationBar: _buildBottomNav(isDark),
+    );
+  }
+
+  Widget _buildBottomNav(bool isDark) {
+    final inBottomBar = _selectedIndex < 5;
+    final inactiveColor = isDark
+        ? AppColors.darkTextSecondary
+        : AppColors.lightTextSecondary;
+    final navBar = NavigationBar(
+      selectedIndex: inBottomBar ? _selectedIndex : 0,
+      onDestinationSelected: _navigateTo,
+      destinations: [
+        NavigationDestination(
+          icon: const Icon(Icons.dashboard_outlined),
+          selectedIcon: Icon(
+            inBottomBar ? Icons.dashboard_rounded : Icons.dashboard_outlined,
           ),
-          NavigationDestination(
-            icon: Icon(Icons.inventory_2_outlined),
-            selectedIcon: Icon(Icons.inventory_2_rounded),
-            label: 'Stock',
+          label: 'Home',
+        ),
+        const NavigationDestination(
+          icon: Icon(Icons.inventory_2_outlined),
+          selectedIcon: Icon(Icons.inventory_2_rounded),
+          label: 'Stock',
+        ),
+        const NavigationDestination(
+          icon: Icon(Icons.point_of_sale_outlined),
+          selectedIcon: Icon(Icons.point_of_sale_rounded),
+          label: 'Sales',
+        ),
+        const NavigationDestination(
+          icon: Icon(Icons.shopping_bag_outlined),
+          selectedIcon: Icon(Icons.shopping_bag_rounded),
+          label: 'Buy',
+        ),
+        const NavigationDestination(
+          icon: Icon(Icons.people_outline),
+          selectedIcon: Icon(Icons.people_rounded),
+          label: 'Parties',
+        ),
+      ],
+    );
+
+    if (inBottomBar) return navBar;
+
+    // When a drawer-only section (indices 5..11) is open, visually clear the
+    // bottom bar indicator so Home is never falsely highlighted as active.
+    return NavigationBarTheme(
+      data: NavigationBarThemeData(
+        indicatorColor: Colors.transparent,
+        iconTheme: WidgetStateProperty.all(
+          IconThemeData(color: inactiveColor),
+        ),
+        labelTextStyle: WidgetStateProperty.all(
+          TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w500,
+            color: inactiveColor,
           ),
-          NavigationDestination(
-            icon: Icon(Icons.point_of_sale_outlined),
-            selectedIcon: Icon(Icons.point_of_sale_rounded),
-            label: 'Sales',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.shopping_bag_outlined),
-            selectedIcon: Icon(Icons.shopping_bag_rounded),
-            label: 'Buy',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.people_outline),
-            selectedIcon: Icon(Icons.people_rounded),
-            label: 'Parties',
-          ),
-        ],
+        ),
       ),
+      child: navBar,
     );
   }
 }

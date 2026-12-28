@@ -19,6 +19,7 @@ class PurchasesScreen extends StatefulWidget {
 
 class _PurchasesScreenState extends State<PurchasesScreen> {
   final _searchCtrl = TextEditingController();
+  String _filter = 'All';
 
   @override
   void dispose() {
@@ -33,6 +34,9 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
     final q = _searchCtrl.text.trim().toLowerCase();
 
     final list = ops.purchases.where((p) {
+      if (_filter == 'Paid' && p.paymentStatus != 'paid') return false;
+      if (_filter == 'Due' && p.dueAmount <= 0.005) return false;
+      if (_filter == 'Overdue' && !p.isOverdue) return false;
       if (q.isEmpty) return true;
       return p.referenceNumber.toLowerCase().contains(q) ||
           p.supplierName.toLowerCase().contains(q);
@@ -44,10 +48,30 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
         children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
-            child: SearchFilterBar(
-              controller: _searchCtrl,
-              hintText: 'Search ref # or supplier...',
-              onChanged: (_) => setState(() {}),
+            child: Column(
+              children: [
+                SearchFilterBar(
+                  controller: _searchCtrl,
+                  hintText: 'Search ref # or supplier...',
+                  onChanged: (_) => setState(() {}),
+                ),
+                const SizedBox(height: 8),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      for (final f in ['All', 'Paid', 'Due', 'Overdue']) ...[
+                        ChoiceChip(
+                          label: Text(f),
+                          selected: _filter == f,
+                          onSelected: (_) => setState(() => _filter = f),
+                        ),
+                        const SizedBox(width: 8),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
             ),
           ),
           Expanded(
@@ -71,7 +95,12 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
                     separatorBuilder: (_, _) => const SizedBox(height: 8),
                     itemBuilder: (context, index) {
                       final p = list[index];
-                      final color = p.dueAmount > 0 ? AppColors.warning : AppColors.success;
+                      final overdue = p.isOverdue;
+                      final color = overdue
+                          ? AppColors.error
+                          : p.dueAmount > 0.005
+                              ? AppColors.warning
+                              : AppColors.success;
                       return AppCard(
                         onTap: () => Navigator.push(
                           context,
@@ -99,8 +128,12 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
                                   ),
                                   const SizedBox(height: 4),
                                   Text(
-                                    '${p.items.length} item(s) • ${p.paymentMethod.toUpperCase()}',
-                                    style: const TextStyle(fontSize: 11),
+                                    '${p.items.length} item(s) • ${p.paymentMethod.toUpperCase()}'
+                                    '${p.dueDate != null ? ' • Due ${AppFormatters.date(p.dueDate!)}' : ''}',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: overdue ? AppColors.error : null,
+                                    ),
                                   ),
                                 ],
                               ),
@@ -126,9 +159,11 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
                                     borderRadius: BorderRadius.circular(6),
                                   ),
                                   child: Text(
-                                    p.dueAmount > 0
-                                        ? 'DUE ${AppFormatters.currency(p.dueAmount, currencyCode: cur)}'
-                                        : 'PAID',
+                                    overdue
+                                        ? 'OVERDUE ${AppFormatters.currency(p.dueAmount, currencyCode: cur)}'
+                                        : p.dueAmount > 0.005
+                                            ? 'DUE ${AppFormatters.currency(p.dueAmount, currencyCode: cur)}'
+                                            : 'PAID',
                                     style: TextStyle(
                                       fontSize: 10,
                                       fontWeight: FontWeight.w700,

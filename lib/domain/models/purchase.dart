@@ -45,6 +45,16 @@ class Purchase {
   final DateTime updatedAt;
   final List<PurchaseItem> items;
 
+  bool isOverdueAsOf([DateTime? asOf]) {
+    if (dueAmount <= 0.005 || dueDate == null) return false;
+    final ref = asOf ?? DateTime.now();
+    final refDay = DateTime(ref.year, ref.month, ref.day);
+    final dueDay = DateTime(dueDate!.year, dueDate!.month, dueDate!.day);
+    return refDay.isAfter(dueDay);
+  }
+
+  bool get isOverdue => isOverdueAsOf();
+
   Map<String, dynamic> toMap() => {
         'id': id,
         'business_id': businessId,

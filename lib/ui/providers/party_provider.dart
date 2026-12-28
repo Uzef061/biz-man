@@ -62,6 +62,7 @@ class PartyProvider extends ChangeNotifier {
     String phone = '',
     String address = '',
     String email = '',
+    String notes = '',
   }) async {
     final c = await _repo.saveCustomer(
       id: id,
@@ -70,9 +71,15 @@ class PartyProvider extends ChangeNotifier {
       phone: phone,
       address: address,
       email: email,
+      notes: notes,
     );
     await load(businessId);
     return c;
+  }
+
+  Future<void> deleteCustomerIfUnused(String businessId, String customerId) async {
+    await _repo.deleteCustomerIfUnused(businessId, customerId);
+    await load(businessId);
   }
 
   Future<Supplier> saveSupplier({
@@ -82,6 +89,7 @@ class PartyProvider extends ChangeNotifier {
     String phone = '',
     String address = '',
     String email = '',
+    String notes = '',
   }) async {
     final s = await _repo.saveSupplier(
       id: id,
@@ -90,9 +98,15 @@ class PartyProvider extends ChangeNotifier {
       phone: phone,
       address: address,
       email: email,
+      notes: notes,
     );
     await load(businessId);
     return s;
+  }
+
+  Future<void> deleteSupplierIfUnused(String businessId, String supplierId) async {
+    await _repo.deleteSupplierIfUnused(businessId, supplierId);
+    await load(businessId);
   }
 
   Future<PaymentRecord> receiveCustomerPayment({

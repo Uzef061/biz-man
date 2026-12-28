@@ -36,9 +36,11 @@ class _CreateSaleScreenState extends State<CreateSaleScreen> {
   String _paymentMethod = 'cash';
   final _discountCtrl = TextEditingController(text: '0');
   final _taxPercentCtrl = TextEditingController(text: '0');
+  final _storeCreditCtrl = TextEditingController(text: '0');
   final _paidCtrl = TextEditingController();
   final _notesCtrl = TextEditingController();
   final DateTime _saleDate = DateTime.now();
+  DateTime? _dueDate;
   // Prevents accidental duplicate invoice submission on double-tap
   final String _idempotencyKey = IdGenerator.newId();
   bool _saving = false;
@@ -55,6 +57,7 @@ class _CreateSaleScreenState extends State<CreateSaleScreen> {
   void dispose() {
     _discountCtrl.dispose();
     _taxPercentCtrl.dispose();
+    _storeCreditCtrl.dispose();
     _paidCtrl.dispose();
     _notesCtrl.dispose();
     super.dispose();
@@ -66,6 +69,16 @@ class _CreateSaleScreenState extends State<CreateSaleScreen> {
   double get _net => (_subtotal - _discount).clamp(0, double.infinity);
   double get _taxAmount => (_net * _taxPct / 100);
   double get _grandTotal => _net + _taxAmount;
+  double get _availableStoreCredit => _selectedCustomer?.storeCredit ?? 0;
+  double get _maxRedeemableCredit =>
+      _availableStoreCredit < _grandTotal ? _availableStoreCredit : _grandTotal;
+  double get _requestedStoreCredit =>
+      double.tryParse(_storeCreditCtrl.text.trim()) ?? 0;
+  double get _effectiveStoreCredit => _selectedCustomer == null
+      ? 0
+      : _requestedStoreCredit.clamp(0.0, _maxRedeemableCredit);
+  double get _payableAfterCredit =>
+      (_grandTotal - _effectiveStoreCredit).clamp(0.0, _grandTotal);
 
   void _syncPaidField() {
     if (_paymentMethod == 'credit') {
@@ -73,7 +86,7 @@ class _CreateSaleScreenState extends State<CreateSaleScreen> {
       return;
     }
     if (!_customPaid) {
-      _paidCtrl.text = _grandTotal.toStringAsFixed(2);
+      _paidCtrl.text = _payableAfterCredit.toStringAsFixed(2);
     }
   }
 
@@ -166,13 +179,37 @@ class _CreateSaleScreenState extends State<CreateSaleScreen> {
       );
       return;
     }
+    if (_requestedStoreCredit < 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Store credit cannot be negative.')),
+      );
+      return;
+    }
+    if (_requestedStoreCredit > _availableStoreCredit + 0.005) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Store credit exceeds available balance (${_availableStoreCredit.toStringAsFixed(2)}).',
+          ),
+        ),
+      );
+      return;
+    }
+    if (_requestedStoreCredit > _grandTotal + 0.005) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Store credit cannot exceed invoice total.')),
+      );
+      return;
+    }
+
     final paid = _paymentMethod == 'credit'
         ? (double.tryParse(_paidCtrl.text.trim()) ?? 0)
         : (_customPaid
-            ? (double.tryParse(_paidCtrl.text.trim()) ?? _grandTotal)
-            : _grandTotal);
+            ? (double.tryParse(_paidCtrl.text.trim()) ?? _payableAfterCredit)
+            : _payableAfterCredit);
 
-    if ((_grandTotal - paid) > 0.01 && _selectedCustomer == null) {
+    final due = (_payableAfterCredit - paid).clamp(0.0, _payableAfterCredit);
+    if (due > 0.01 && _selectedCustomer == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('Select a customer for credit or partial payment sales.'),
@@ -208,9 +245,11 @@ class _CreateSaleScreenState extends State<CreateSaleScreen> {
                 .toList(),
             discountAmount: _discount,
             taxAmount: _taxAmount,
+            storeCreditApplied: _effectiveStoreCredit,
             paidAmount: paid,
             paymentMethod: _paymentMethod,
             notes: _notesCtrl.text.trim(),
+            dueDate: _dueDate,
             idempotencyKey: _idempotencyKey,
           );
       await inv.load(biz.id);
@@ -264,8 +303,67 @@ class _CreateSaleScreenState extends State<CreateSaleScreen> {
                       ),
                     ),
                   ],
-                  onChanged: (v) => setState(() => _selectedCustomer = v),
+                  onChanged: (v) => setState(() {
+                    _selectedCustomer = v;
+                    _storeCreditCtrl.text = '0';
+                    _customPaid = false;
+                    _syncPaidField();
+                  }),
                 ),
+                if (_selectedCustomer != null && _availableStoreCredit > 0.005) ...[
+                  const SizedBox(height: 10),
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: AppColors.primarySoft.withValues(alpha: 0.55),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text(
+                              'Available Store Credit: ${AppFormatters.currency(_availableStoreCredit, currencyCode: cur)}',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: AppColors.primaryDark,
+                              ),
+                            ),
+                            TextButton(
+                              style: TextButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                minimumSize: Size.zero,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              onPressed: () => setState(() {
+                                _storeCreditCtrl.text = _maxRedeemableCredit.toStringAsFixed(2);
+                                _customPaid = false;
+                                _syncPaidField();
+                              }),
+                              child: const Text('Apply Max'),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        TextField(
+                          controller: _storeCreditCtrl,
+                          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                          decoration: const InputDecoration(
+                            labelText: 'Redeem Store Credit',
+                            isDense: true,
+                          ),
+                          onChanged: (_) => setState(() {
+                            _customPaid = false;
+                            _syncPaidField();
+                          }),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 12),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -392,6 +490,38 @@ class _CreateSaleScreenState extends State<CreateSaleScreen> {
                   onChanged: (_) => setState(() => _customPaid = true),
                 ),
                 const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () async {
+                          final picked = await showDatePicker(
+                            context: context,
+                            initialDate: _dueDate ?? _saleDate.add(const Duration(days: 7)),
+                            firstDate: DateTime(_saleDate.year - 1),
+                            lastDate: _saleDate.add(const Duration(days: 730)),
+                          );
+                          if (picked != null && mounted) {
+                            setState(() => _dueDate = picked);
+                          }
+                        },
+                        icon: const Icon(Icons.event_outlined, size: 18),
+                        label: Text(
+                          _dueDate == null
+                              ? 'Due Date (Optional)'
+                              : 'Due: ${AppFormatters.date(_dueDate!)}',
+                        ),
+                      ),
+                    ),
+                    if (_dueDate != null)
+                      IconButton(
+                        tooltip: 'Clear due date',
+                        icon: const Icon(Icons.close, size: 18),
+                        onPressed: () => setState(() => _dueDate = null),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 12),
                 TextField(
                   controller: _notesCtrl,
                   decoration: const InputDecoration(labelText: 'Notes (Optional)'),
@@ -415,6 +545,18 @@ class _CreateSaleScreenState extends State<CreateSaleScreen> {
                   bold: true,
                   color: AppColors.primaryDark,
                 ),
+                if (_effectiveStoreCredit > 0) ...[
+                  _SumRow(
+                    'Store Credit Applied',
+                    '-${AppFormatters.currency(_effectiveStoreCredit, currencyCode: cur)}',
+                    color: AppColors.primaryDark,
+                  ),
+                  _SumRow(
+                    'Remaining Payable',
+                    AppFormatters.currency(_payableAfterCredit, currencyCode: cur),
+                    bold: true,
+                  ),
+                ],
               ],
             ),
           ),

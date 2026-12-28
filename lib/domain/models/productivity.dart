@@ -10,7 +10,7 @@ class ReminderItem {
     this.linkedType,
     this.linkedId,
     this.linkedName,
-    this.repeatFrequency = 'none', // none, daily, weekly, monthly
+    this.repeatFrequency = 'none', // none, daily, weekly, monthly, yearly
     this.isCompleted = false,
     required this.createdAt,
     required this.updatedAt,
@@ -32,6 +32,47 @@ class ReminderItem {
   final DateTime updatedAt;
 
   bool get isOverdue => !isCompleted && dueAt.isBefore(DateTime.now());
+  bool get isRepeating => repeatFrequency != 'none';
+
+  /// Computes the next recurrence preserving wall-clock time and safely
+  /// clamping month-end and leap-year dates (e.g. Jan 31 -> Feb 28/29,
+  /// Feb 29 2024 + 1 year -> Feb 28 2025).
+  static DateTime? nextOccurrence(DateTime from, String frequency) {
+    int daysInMonth(int year, int month) {
+      final firstNext = month == 12 ? DateTime(year + 1, 1, 1) : DateTime(year, month + 1, 1);
+      return firstNext.subtract(const Duration(days: 1)).day;
+    }
+
+    switch (frequency.toLowerCase()) {
+      case 'daily':
+        return DateTime(from.year, from.month, from.day + 1, from.hour, from.minute);
+      case 'weekly':
+        return DateTime(from.year, from.month, from.day + 7, from.hour, from.minute);
+      case 'monthly':
+        final nextMonth = from.month == 12 ? 1 : from.month + 1;
+        final nextYear = from.month == 12 ? from.year + 1 : from.year;
+        final maxDay = daysInMonth(nextYear, nextMonth);
+        return DateTime(
+          nextYear,
+          nextMonth,
+          from.day <= maxDay ? from.day : maxDay,
+          from.hour,
+          from.minute,
+        );
+      case 'yearly':
+        final nextYear = from.year + 1;
+        final maxDay = daysInMonth(nextYear, from.month);
+        return DateTime(
+          nextYear,
+          from.month,
+          from.day <= maxDay ? from.day : maxDay,
+          from.hour,
+          from.minute,
+        );
+      default:
+        return null;
+    }
+  }
 
   Map<String, dynamic> toMap() => {
         'id': id,

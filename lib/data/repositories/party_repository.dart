@@ -35,7 +35,12 @@ class PartyRepository {
     String phone = '',
     String address = '',
     String email = '',
+    String notes = '',
   }) async {
+    final cleanName = name.trim();
+    if (cleanName.isEmpty) {
+      throw ArgumentError('Customer name is required.');
+    }
     final db = await _dbHelper.database;
     final now = DateTime.now();
 
@@ -43,10 +48,11 @@ class PartyRepository {
       final customer = Customer(
         id: IdGenerator.newId(),
         businessId: businessId,
-        name: name.trim(),
+        name: cleanName,
         phone: phone.trim(),
         address: address.trim(),
         email: email.trim(),
+        notes: notes.trim(),
         createdAt: now,
         updatedAt: now,
       );
@@ -64,13 +70,20 @@ class PartyRepository {
       return customer;
     }
 
-    final existingRows =
-        await db.query('customers', where: 'id = ?', whereArgs: [id], limit: 1);
+    final existingRows = await db.query(
+      'customers',
+      where: 'id = ? AND business_id = ?',
+      whereArgs: [id, businessId],
+      limit: 1,
+    );
+    if (existingRows.isEmpty) throw StateError('Customer not found.');
+    // Preserve all historical financial balances; edit profile metadata only.
     final updated = Customer.fromMap(existingRows.first).copyWith(
-      name: name.trim(),
+      name: cleanName,
       phone: phone.trim(),
       address: address.trim(),
       email: email.trim(),
+      notes: notes.trim(),
       version: (existingRows.first['version'] as int? ?? 1) + 1,
       syncStatus: 'pending',
       updatedAt: now,
@@ -93,6 +106,52 @@ class PartyRepository {
       );
     });
     return updated;
+  }
+
+  /// Deletes a customer only if no financial transactions reference them.
+  Future<void> deleteCustomerIfUnused(String businessId, String customerId) async {
+    final db = await _dbHelper.database;
+    await db.transaction((txn) async {
+      final salesCount = await _count(
+        txn,
+        'SELECT COUNT(*) FROM sales WHERE business_id = ? AND customer_id = ?',
+        [businessId, customerId],
+      );
+      final returnsCount = await _count(
+        txn,
+        'SELECT COUNT(*) FROM sales_returns WHERE business_id = ? AND customer_id = ?',
+        [businessId, customerId],
+      );
+      final paymentsCount = await _count(
+        txn,
+        "SELECT COUNT(*) FROM payments WHERE business_id = ? AND party_type = 'customer' AND party_id = ?",
+        [businessId, customerId],
+      );
+      final ledgerCount = await _count(
+        txn,
+        "SELECT COUNT(*) FROM ledger_entries WHERE business_id = ? AND party_type = 'customer' AND party_id = ?",
+        [businessId, customerId],
+      );
+      if (salesCount > 0 || returnsCount > 0 || paymentsCount > 0 || ledgerCount > 0) {
+        throw StateError(
+          'Cannot delete customer with existing financial transactions.',
+        );
+      }
+      final deleted = await txn.delete(
+        'customers',
+        where: 'id = ? AND business_id = ?',
+        whereArgs: [customerId, businessId],
+      );
+      if (deleted == 0) throw StateError('Customer not found.');
+      await _dbHelper.enqueueSync(
+        txn,
+        businessId: businessId,
+        entityType: 'customer',
+        entityId: customerId,
+        operation: 'delete',
+        payload: {'id': customerId},
+      );
+    });
   }
 
   Future<List<Supplier>> getSuppliers(String businessId, {String? query}) async {
@@ -119,7 +178,12 @@ class PartyRepository {
     String phone = '',
     String address = '',
     String email = '',
+    String notes = '',
   }) async {
+    final cleanName = name.trim();
+    if (cleanName.isEmpty) {
+      throw ArgumentError('Supplier name is required.');
+    }
     final db = await _dbHelper.database;
     final now = DateTime.now();
 
@@ -127,10 +191,11 @@ class PartyRepository {
       final supplier = Supplier(
         id: IdGenerator.newId(),
         businessId: businessId,
-        name: name.trim(),
+        name: cleanName,
         phone: phone.trim(),
         address: address.trim(),
         email: email.trim(),
+        notes: notes.trim(),
         createdAt: now,
         updatedAt: now,
       );
@@ -148,13 +213,20 @@ class PartyRepository {
       return supplier;
     }
 
-    final existingRows =
-        await db.query('suppliers', where: 'id = ?', whereArgs: [id], limit: 1);
+    final existingRows = await db.query(
+      'suppliers',
+      where: 'id = ? AND business_id = ?',
+      whereArgs: [id, businessId],
+      limit: 1,
+    );
+    if (existingRows.isEmpty) throw StateError('Supplier not found.');
+    // Preserve all historical financial balances; edit profile metadata only.
     final updated = Supplier.fromMap(existingRows.first).copyWith(
-      name: name.trim(),
+      name: cleanName,
       phone: phone.trim(),
       address: address.trim(),
       email: email.trim(),
+      notes: notes.trim(),
       version: (existingRows.first['version'] as int? ?? 1) + 1,
       syncStatus: 'pending',
       updatedAt: now,
@@ -177,6 +249,61 @@ class PartyRepository {
       );
     });
     return updated;
+  }
+
+  /// Deletes a supplier only if no financial transactions reference them.
+  Future<void> deleteSupplierIfUnused(String businessId, String supplierId) async {
+    final db = await _dbHelper.database;
+    await db.transaction((txn) async {
+      final purchasesCount = await _count(
+        txn,
+        'SELECT COUNT(*) FROM purchases WHERE business_id = ? AND supplier_id = ?',
+        [businessId, supplierId],
+      );
+      final returnsCount = await _count(
+        txn,
+        'SELECT COUNT(*) FROM purchase_returns WHERE business_id = ? AND supplier_id = ?',
+        [businessId, supplierId],
+      );
+      final paymentsCount = await _count(
+        txn,
+        "SELECT COUNT(*) FROM payments WHERE business_id = ? AND party_type = 'supplier' AND party_id = ?",
+        [businessId, supplierId],
+      );
+      final ledgerCount = await _count(
+        txn,
+        "SELECT COUNT(*) FROM ledger_entries WHERE business_id = ? AND party_type = 'supplier' AND party_id = ?",
+        [businessId, supplierId],
+      );
+      if (purchasesCount > 0 ||
+          returnsCount > 0 ||
+          paymentsCount > 0 ||
+          ledgerCount > 0) {
+        throw StateError(
+          'Cannot delete supplier with existing financial transactions.',
+        );
+      }
+      final deleted = await txn.delete(
+        'suppliers',
+        where: 'id = ? AND business_id = ?',
+        whereArgs: [supplierId, businessId],
+      );
+      if (deleted == 0) throw StateError('Supplier not found.');
+      await _dbHelper.enqueueSync(
+        txn,
+        businessId: businessId,
+        entityType: 'supplier',
+        entityId: supplierId,
+        operation: 'delete',
+        payload: {'id': supplierId},
+      );
+    });
+  }
+
+  Future<int> _count(dynamic txn, String sql, List<Object?> args) async {
+    final rows = await txn.rawQuery(sql, args) as List<Map<String, Object?>>;
+    if (rows.isEmpty) return 0;
+    return (rows.first.values.first as num? ?? 0).toInt();
   }
 
   /// Records a payment received from a customer against outstanding dues.

@@ -11,6 +11,7 @@ import '../../providers/business_provider.dart';
 import '../../providers/operations_provider.dart';
 import '../../providers/party_provider.dart';
 import '../../providers/sync_provider.dart';
+import 'parties_screen.dart';
 
 class PartyDetailScreen extends StatefulWidget {
   const PartyDetailScreen({
@@ -81,6 +82,73 @@ class _PartyDetailScreenState extends State<PartyDetailScreen> {
     }
   }
 
+  Future<void> _editProfile(Customer? customer, Supplier? supplier) async {
+    final bizId = context.read<BusinessProvider>().businessId;
+    if (bizId == null) return;
+    final saved = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => PartyFormDialog(
+        businessId: bizId,
+        isCustomer: isCustomer,
+        existingCustomer: customer,
+        existingSupplier: supplier,
+      ),
+    );
+    if (saved == true && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(isCustomer ? 'Customer profile updated.' : 'Supplier profile updated.'),
+        ),
+      );
+    }
+  }
+
+  Future<void> _confirmDelete(String name) async {
+    final bizId = context.read<BusinessProvider>().businessId;
+    if (bizId == null) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Delete $name?'),
+        content: const Text(
+          'Deletion is only permitted when no sales, purchases, payments, or ledger entries exist for this party.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: AppColors.error),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    try {
+      final prov = context.read<PartyProvider>();
+      final sync = context.read<SyncProvider>();
+      if (isCustomer) {
+        await prov.deleteCustomerIfUnused(bizId, widget.partyId);
+      } else {
+        await prov.deleteSupplierIfUnused(bizId, widget.partyId);
+      }
+      await sync.refresh(bizId);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('$name deleted.')),
+        );
+        Navigator.pop(context);
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('$e')),
+        );
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final parties = context.watch<PartyProvider>();
@@ -102,12 +170,31 @@ class _PartyDetailScreenState extends State<PartyDetailScreen> {
     final name = customer?.name ?? supplier?.name ?? 'Party';
     final phone = customer?.phone ?? supplier?.phone ?? '';
     final address = customer?.address ?? supplier?.address ?? '';
+    final email = customer?.email ?? supplier?.email ?? '';
+    final notes = customer?.notes ?? supplier?.notes ?? '';
+    final storeCredit = customer?.storeCredit ?? 0;
     final total = customer?.totalPurchases ?? supplier?.totalPurchases ?? 0;
     final paid = customer?.totalPaid ?? supplier?.totalPaid ?? 0;
     final due = customer?.balanceDue ?? supplier?.balanceDue ?? 0;
 
     return Scaffold(
-      appBar: AppBar(title: Text(name)),
+      appBar: AppBar(
+        title: Text(name),
+        actions: [
+          if (customer != null || supplier != null) ...[
+            IconButton(
+              tooltip: 'Edit Profile',
+              icon: const Icon(Icons.edit_outlined),
+              onPressed: () => _editProfile(customer, supplier),
+            ),
+            IconButton(
+              tooltip: 'Delete Party',
+              icon: const Icon(Icons.delete_outline),
+              onPressed: () => _confirmDelete(name),
+            ),
+          ],
+        ],
+      ),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
@@ -116,7 +203,23 @@ class _PartyDetailScreenState extends State<PartyDetailScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 if (phone.isNotEmpty) Text('Phone: $phone'),
+                if (email.isNotEmpty) Text('Email: $email'),
                 if (address.isNotEmpty) Text('Address: $address'),
+                if (notes.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text('Notes: $notes', style: const TextStyle(fontSize: 12)),
+                ],
+                if (isCustomer && storeCredit > 0.005) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    'Store Credit Available: ${AppFormatters.currency(storeCredit, currencyCode: cur)}',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: AppColors.primaryDark,
+                    ),
+                  ),
+                ],
                 const Divider(height: 20),
                 Row(
                   children: [

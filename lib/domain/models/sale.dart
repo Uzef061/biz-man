@@ -11,6 +11,7 @@ class Sale {
     this.taxAmount = 0,
     required this.totalAmount,
     required this.paidAmount,
+    this.storeCreditApplied = 0,
     required this.dueAmount,
     required this.cogsTotal,
     required this.paymentMethod, // cash, bank, upi, credit
@@ -35,6 +36,7 @@ class Sale {
   final double taxAmount;
   final double totalAmount;
   final double paidAmount;
+  final double storeCreditApplied;
   final double dueAmount;
   final double cogsTotal;
   final String paymentMethod;
@@ -50,6 +52,26 @@ class Sale {
   double get netRevenue => subtotal - discountAmount;
   double get grossProfit => netRevenue - cogsTotal;
 
+  bool isOverdueAsOf([DateTime? asOf]) => isOverdueBalance(
+        dueAmount: dueAmount,
+        dueDate: dueDate,
+        asOf: asOf,
+      );
+
+  bool get isOverdue => isOverdueAsOf();
+
+  static bool isOverdueBalance({
+    required double dueAmount,
+    required DateTime? dueDate,
+    DateTime? asOf,
+  }) {
+    if (dueAmount <= 0.005 || dueDate == null) return false;
+    final ref = asOf ?? DateTime.now();
+    final refDay = DateTime(ref.year, ref.month, ref.day);
+    final dueDay = DateTime(dueDate.year, dueDate.month, dueDate.day);
+    return refDay.isAfter(dueDay);
+  }
+
   Map<String, dynamic> toMap() => {
         'id': id,
         'business_id': businessId,
@@ -62,6 +84,7 @@ class Sale {
         'tax_amount': taxAmount,
         'total_amount': totalAmount,
         'paid_amount': paidAmount,
+        'store_credit_applied': storeCreditApplied,
         'due_amount': dueAmount,
         'cogs_total': cogsTotal,
         'payment_method': paymentMethod,
@@ -87,6 +110,7 @@ class Sale {
         taxAmount: (map['tax_amount'] as num? ?? 0).toDouble(),
         totalAmount: (map['total_amount'] as num).toDouble(),
         paidAmount: (map['paid_amount'] as num? ?? 0).toDouble(),
+        storeCreditApplied: (map['store_credit_applied'] as num? ?? 0).toDouble(),
         dueAmount: (map['due_amount'] as num? ?? 0).toDouble(),
         cogsTotal: (map['cogs_total'] as num? ?? 0).toDouble(),
         paymentMethod: map['payment_method'] as String? ?? 'cash',

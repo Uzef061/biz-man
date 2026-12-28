@@ -180,6 +180,7 @@ class TransactionRepository {
     required List<SaleLineDraft> items,
     double discountAmount = 0,
     double taxAmount = 0,
+    double storeCreditApplied = 0,
     required double paidAmount,
     required String paymentMethod, // cash, bank, upi, credit
     String notes = '',
@@ -187,6 +188,9 @@ class TransactionRepository {
     String? idempotencyKey,
   }) async {
     if (items.isEmpty) throw ArgumentError('Sale must contain at least one item.');
+    if (storeCreditApplied < 0) {
+      throw ArgumentError('Store credit applied cannot be negative.');
+    }
     final db = await _dbHelper.database;
     final now = DateTime.now();
 
@@ -220,16 +224,45 @@ class TransactionRepository {
       final clampedDiscount = discountAmount.clamp(0.0, subtotal);
       final netRevenue = subtotal - clampedDiscount;
       final totalAmount = netRevenue + taxAmount;
-      final effectivePaid = paidAmount.clamp(0.0, totalAmount);
-      final dueAmount = (totalAmount - effectivePaid).clamp(0.0, totalAmount);
 
-      if (dueAmount > 0 && customerId == null) {
+      if (storeCreditApplied > totalAmount + 0.005) {
+        throw StateError('Store credit applied cannot exceed the invoice total.');
+      }
+      final effectiveStoreCredit = storeCreditApplied.clamp(0.0, totalAmount);
+      if (effectiveStoreCredit > 0.005) {
+        if (customerId == null) {
+          throw StateError('Please select a customer to redeem store credit.');
+        }
+        final custRows = await txn.query(
+          'customers',
+          columns: ['store_credit'],
+          where: 'id = ? AND business_id = ?',
+          whereArgs: [customerId, businessId],
+          limit: 1,
+        );
+        if (custRows.isEmpty) {
+          throw StateError('Customer not found.');
+        }
+        final availableCredit =
+            (custRows.first['store_credit'] as num? ?? 0).toDouble();
+        if (effectiveStoreCredit > availableCredit + 0.005) {
+          throw StateError(
+            'Insufficient store credit. Available: ${availableCredit.toStringAsFixed(2)}.',
+          );
+        }
+      }
+
+      final payableAfterCredit = (totalAmount - effectiveStoreCredit).clamp(0.0, totalAmount);
+      final effectivePaid = paidAmount.clamp(0.0, payableAfterCredit);
+      final dueAmount = (payableAfterCredit - effectivePaid).clamp(0.0, payableAfterCredit);
+
+      if (dueAmount > 0.005 && customerId == null) {
         throw StateError('Please select a customer for credit or partial sales.');
       }
 
       final status = dueAmount <= 0.005
           ? 'paid'
-          : effectivePaid > 0
+          : (effectivePaid > 0 || effectiveStoreCredit > 0)
               ? 'partial'
               : 'unpaid';
 
@@ -313,6 +346,7 @@ class TransactionRepository {
         taxAmount: taxAmount,
         totalAmount: totalAmount,
         paidAmount: effectivePaid,
+        storeCreditApplied: effectiveStoreCredit,
         dueAmount: dueAmount,
         cogsTotal: cogsTotal,
         paymentMethod: paymentMethod,
@@ -337,12 +371,20 @@ class TransactionRepository {
           SET total_purchases = total_purchases + ?,
               total_paid = total_paid + ?,
               balance_due = balance_due + ?,
+              store_credit = MAX(0, store_credit - ?),
               version = version + 1,
               sync_status = 'pending',
               updated_at = ?
           WHERE id = ?
           ''',
-          [totalAmount, effectivePaid, dueAmount, now.toIso8601String(), customerId],
+          [
+            totalAmount,
+            effectivePaid,
+            dueAmount,
+            effectiveStoreCredit,
+            now.toIso8601String(),
+            customerId,
+          ],
         );
       }
 
@@ -376,6 +418,15 @@ class TransactionRepository {
 
       // Post balanced double-entry accounting
       final lines = <JournalLineInput>[];
+      if (effectiveStoreCredit > 0) {
+        // Store credit settles a liability (2200) — never treated as discount or revenue reduction.
+        lines.add(JournalLineInput(
+          accountCode: SeedAccounts.storeCredit,
+          debit: effectiveStoreCredit,
+          partyType: 'customer',
+          partyId: customerId,
+        ));
+      }
       if (effectivePaid > 0) {
         lines.add(JournalLineInput(
           accountCode: SeedAccounts.paymentAccountCode(paymentMethod),
@@ -1514,6 +1565,202 @@ class TransactionRepository {
         payload: expense.toMap(),
       );
       return expense;
+    });
+  }
+
+  /// Edits safe metadata on an existing (non-voided) expense while preserving
+  /// its reference number, amount, and payment method. If the expense category
+  /// maps to a different GL expense account, posts a balanced reclassification
+  /// journal entry instead of mutating historical ledger rows.
+  Future<Expense> updateExpenseMetadata({
+    required String businessId,
+    required String expenseId,
+    required String category,
+    required DateTime expenseDate,
+    String description = '',
+    String? idempotencyKey,
+  }) async {
+    final db = await _dbHelper.database;
+    final now = DateTime.now();
+
+    return db.transaction((txn) async {
+      final rows = await txn.query(
+        'expenses',
+        where: 'id = ? AND business_id = ?',
+        whereArgs: [expenseId, businessId],
+        limit: 1,
+      );
+      if (rows.isEmpty) throw StateError('Expense not found.');
+      final existing = Expense.fromMap(rows.first);
+      if (existing.isVoided) {
+        throw StateError('Voided expenses cannot be edited.');
+      }
+
+      final oldAcc = SeedAccounts.expenseAccountCode(existing.category);
+      final newAcc = SeedAccounts.expenseAccountCode(category);
+      if (oldAcc != newAcc) {
+        final adjSeq = await _dbHelper.nextSequence(txn, businessId, 'ADJ');
+        final adjRef = IdGenerator.reference('ADJ', adjSeq);
+        await _dbHelper.createJournalEntry(
+          txn,
+          businessId: businessId,
+          referenceNumber: adjRef,
+          entryDate: expenseDate,
+          sourceType: 'expense_reclass',
+          sourceId: idempotencyKey ?? existing.id,
+          description:
+              'Reclassify ${existing.referenceNumber}: ${existing.category} → $category',
+          lines: [
+            JournalLineInput(accountCode: newAcc, debit: existing.amount),
+            JournalLineInput(accountCode: oldAcc, credit: existing.amount),
+          ],
+        );
+      }
+
+      final updated = existing.copyWith(
+        category: category,
+        expenseDate: expenseDate,
+        description: description.trim(),
+        version: existing.version + 1,
+        syncStatus: 'pending',
+        updatedAt: now,
+      );
+
+      await txn.update(
+        'expenses',
+        updated.toMap(),
+        where: 'id = ? AND business_id = ?',
+        whereArgs: [existing.id, businessId],
+      );
+
+      await _dbHelper.enqueueSync(
+        txn,
+        businessId: businessId,
+        entityType: 'expense',
+        entityId: updated.id,
+        operation: 'update',
+        payload: updated.toMap(),
+        version: updated.version,
+      );
+      return updated;
+    });
+  }
+
+  /// Voids a posted expense using an accounting-safe reversal entry.
+  /// Original ledger entries and expense audit history are never deleted.
+  Future<Expense> voidExpense({
+    required String businessId,
+    required String expenseId,
+    String reason = '',
+    String? idempotencyKey,
+  }) async {
+    final db = await _dbHelper.database;
+    final now = DateTime.now();
+
+    return db.transaction((txn) async {
+      if (idempotencyKey != null && idempotencyKey.isNotEmpty) {
+        final dup = await txn.query(
+          'payments',
+          columns: ['id'],
+          where: 'id = ?',
+          whereArgs: [idempotencyKey],
+          limit: 1,
+        );
+        if (dup.isNotEmpty) {
+          final rows = await txn.query(
+            'expenses',
+            where: 'id = ? AND business_id = ?',
+            whereArgs: [expenseId, businessId],
+            limit: 1,
+          );
+          if (rows.isNotEmpty) return Expense.fromMap(rows.first);
+        }
+      }
+
+      final rows = await txn.query(
+        'expenses',
+        where: 'id = ? AND business_id = ?',
+        whereArgs: [expenseId, businessId],
+        limit: 1,
+      );
+      if (rows.isEmpty) throw StateError('Expense not found.');
+      final existing = Expense.fromMap(rows.first);
+      if (existing.isVoided) {
+        throw StateError('Expense ${existing.referenceNumber} is already voided.');
+      }
+
+      final updated = existing.copyWith(
+        isVoided: true,
+        voidReason: reason.trim(),
+        version: existing.version + 1,
+        syncStatus: 'pending',
+        updatedAt: now,
+      );
+
+      await txn.update(
+        'expenses',
+        updated.toMap(),
+        where: 'id = ? AND business_id = ?',
+        whereArgs: [existing.id, businessId],
+      );
+
+      final payAcc = SeedAccounts.paymentAccountCode(existing.paymentMethod);
+      final rctSeq = await _dbHelper.nextSequence(txn, businessId, 'RCT');
+      final rctRef = IdGenerator.reference('RCT', rctSeq);
+      await txn.insert(
+        'payments',
+        PaymentRecord(
+          id: idempotencyKey ?? IdGenerator.newId(),
+          businessId: businessId,
+          referenceNumber: rctRef,
+          type: 'receipt',
+          amount: existing.amount,
+          paymentDate: now,
+          paymentMethod: existing.paymentMethod,
+          toAccountCode: payAcc,
+          cashFlowCategory: 'operating',
+          description: reason.trim().isEmpty
+              ? 'Voided expense ${existing.referenceNumber}'
+              : 'Voided ${existing.referenceNumber}: ${reason.trim()}',
+          sourceType: 'expense_void',
+          sourceId: existing.id,
+          createdAt: now,
+        ).toMap(),
+      );
+
+      await _dbHelper.createJournalEntry(
+        txn,
+        businessId: businessId,
+        referenceNumber: '${existing.referenceNumber}-REV',
+        entryDate: now,
+        sourceType: 'expense_void',
+        sourceId: existing.id,
+        description: reason.trim().isEmpty
+            ? 'Reversal of voided expense ${existing.referenceNumber}'
+            : 'Reversal of ${existing.referenceNumber}: ${reason.trim()}',
+        lines: [
+          JournalLineInput(
+            accountCode: payAcc,
+            debit: existing.amount,
+            paymentMethod: existing.paymentMethod,
+          ),
+          JournalLineInput(
+            accountCode: SeedAccounts.expenseAccountCode(existing.category),
+            credit: existing.amount,
+          ),
+        ],
+      );
+
+      await _dbHelper.enqueueSync(
+        txn,
+        businessId: businessId,
+        entityType: 'expense',
+        entityId: updated.id,
+        operation: 'update',
+        payload: updated.toMap(),
+        version: updated.version,
+      );
+      return updated;
     });
   }
 

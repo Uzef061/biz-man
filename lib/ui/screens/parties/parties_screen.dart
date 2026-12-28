@@ -5,8 +5,11 @@ import '../../../core/utils/formatters.dart';
 import '../../../core/widgets/app_card.dart';
 import '../../../core/widgets/empty_state.dart';
 import '../../../core/widgets/search_filter_bar.dart';
+import '../../../domain/models/party.dart';
 import '../../providers/business_provider.dart';
+import '../../providers/operations_provider.dart';
 import '../../providers/party_provider.dart';
+import '../../providers/sync_provider.dart';
 import 'party_detail_screen.dart';
 
 class PartiesScreen extends StatefulWidget {
@@ -20,6 +23,7 @@ class _PartiesScreenState extends State<PartiesScreen>
     with SingleTickerProviderStateMixin {
   late final TabController _tabCtrl;
   final _searchCtrl = TextEditingController();
+  String _filter = 'All';
 
   @override
   void initState() {
@@ -40,7 +44,7 @@ class _PartiesScreenState extends State<PartiesScreen>
     final saved = await showDialog<bool>(
       context: context,
       barrierDismissible: false,
-      builder: (_) => _PartyFormDialog(
+      builder: (_) => PartyFormDialog(
         businessId: bizId,
         isCustomer: isCustomer,
       ),
@@ -57,15 +61,33 @@ class _PartiesScreenState extends State<PartiesScreen>
   @override
   Widget build(BuildContext context) {
     final parties = context.watch<PartyProvider>();
+    final ops = context.watch<OperationsProvider>();
     final cur = context.watch<BusinessProvider>().currency;
     final q = _searchCtrl.text.trim().toLowerCase();
 
-    final customers = parties.customers
-        .where((c) => q.isEmpty || c.name.toLowerCase().contains(q) || c.phone.contains(q))
-        .toList();
-    final suppliers = parties.suppliers
-        .where((s) => q.isEmpty || s.name.toLowerCase().contains(q) || s.phone.contains(q))
-        .toList();
+    final overdueCustomerIds = ops.sales
+        .where((s) => s.isOverdue && s.customerId != null)
+        .map((s) => s.customerId!)
+        .toSet();
+    final overdueSupplierIds = ops.purchases
+        .where((p) => p.isOverdue && p.supplierId != null)
+        .map((p) => p.supplierId!)
+        .toSet();
+
+    final customers = parties.customers.where((c) {
+      if (_filter == 'Due' && c.balanceDue <= 0.005) return false;
+      if (_filter == 'Overdue' && !overdueCustomerIds.contains(c.id)) return false;
+      return q.isEmpty ||
+          c.name.toLowerCase().contains(q) ||
+          c.phone.contains(q);
+    }).toList();
+    final suppliers = parties.suppliers.where((s) {
+      if (_filter == 'Due' && s.balanceDue <= 0.005) return false;
+      if (_filter == 'Overdue' && !overdueSupplierIds.contains(s.id)) return false;
+      return q.isEmpty ||
+          s.name.toLowerCase().contains(q) ||
+          s.phone.contains(q);
+    }).toList();
 
     return Scaffold(
       backgroundColor: Colors.transparent,
@@ -80,10 +102,30 @@ class _PartiesScreenState extends State<PartiesScreen>
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
-            child: SearchFilterBar(
-              controller: _searchCtrl,
-              hintText: 'Search name or phone...',
-              onChanged: (_) => setState(() {}),
+            child: Column(
+              children: [
+                SearchFilterBar(
+                  controller: _searchCtrl,
+                  hintText: 'Search name or phone...',
+                  onChanged: (_) => setState(() {}),
+                ),
+                const SizedBox(height: 8),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      for (final f in ['All', 'Due', 'Overdue']) ...[
+                        ChoiceChip(
+                          label: Text(f),
+                          selected: _filter == f,
+                          onSelected: (_) => setState(() => _filter = f),
+                        ),
+                        const SizedBox(width: 8),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
             ),
           ),
           Expanded(
@@ -123,7 +165,25 @@ class _PartiesScreenState extends State<PartiesScreen>
                                   style: const TextStyle(color: AppColors.primaryDark),
                                 ),
                               ),
-                              title: Text(c.name, style: const TextStyle(fontWeight: FontWeight.w700)),
+                              title: Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(c.name, style: const TextStyle(fontWeight: FontWeight.w700)),
+                                  ),
+                                  if (overdueCustomerIds.contains(c.id))
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                      decoration: BoxDecoration(
+                                        color: AppColors.error.withValues(alpha: 0.14),
+                                        borderRadius: BorderRadius.circular(4),
+                                      ),
+                                      child: const Text(
+                                        'OVERDUE',
+                                        style: TextStyle(fontSize: 9, fontWeight: FontWeight.w700, color: AppColors.error),
+                                      ),
+                                    ),
+                                ],
+                              ),
                               subtitle: Text(c.phone.isEmpty ? 'No phone' : c.phone),
                               trailing: Column(
                                 mainAxisAlignment: MainAxisAlignment.center,
@@ -179,7 +239,25 @@ class _PartiesScreenState extends State<PartiesScreen>
                                   style: const TextStyle(color: AppColors.info),
                                 ),
                               ),
-                              title: Text(s.name, style: const TextStyle(fontWeight: FontWeight.w700)),
+                              title: Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(s.name, style: const TextStyle(fontWeight: FontWeight.w700)),
+                                  ),
+                                  if (overdueSupplierIds.contains(s.id))
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                      decoration: BoxDecoration(
+                                        color: AppColors.error.withValues(alpha: 0.14),
+                                        borderRadius: BorderRadius.circular(4),
+                                      ),
+                                      child: const Text(
+                                        'OVERDUE',
+                                        style: TextStyle(fontSize: 9, fontWeight: FontWeight.w700, color: AppColors.error),
+                                      ),
+                                    ),
+                                ],
+                              ),
                               subtitle: Text(s.phone.isEmpty ? 'No phone' : s.phone),
                               trailing: Column(
                                 mainAxisAlignment: MainAxisAlignment.center,
@@ -216,26 +294,54 @@ class _PartiesScreenState extends State<PartiesScreen>
   }
 }
 
-class _PartyFormDialog extends StatefulWidget {
-  const _PartyFormDialog({
+class PartyFormDialog extends StatefulWidget {
+  const PartyFormDialog({
+    super.key,
     required this.businessId,
     required this.isCustomer,
+    this.existingCustomer,
+    this.existingSupplier,
   });
 
   final String businessId;
   final bool isCustomer;
+  final Customer? existingCustomer;
+  final Supplier? existingSupplier;
 
   @override
-  State<_PartyFormDialog> createState() => _PartyFormDialogState();
+  State<PartyFormDialog> createState() => _PartyFormDialogState();
 }
 
-class _PartyFormDialogState extends State<_PartyFormDialog> {
-  final _nameCtrl = TextEditingController();
-  final _phoneCtrl = TextEditingController();
-  final _addressCtrl = TextEditingController();
-  final _emailCtrl = TextEditingController();
+class _PartyFormDialogState extends State<PartyFormDialog> {
+  late final TextEditingController _nameCtrl;
+  late final TextEditingController _phoneCtrl;
+  late final TextEditingController _addressCtrl;
+  late final TextEditingController _emailCtrl;
+  late final TextEditingController _notesCtrl;
   bool _saving = false;
   String? _error;
+
+  bool get _isEdit => widget.existingCustomer != null || widget.existingSupplier != null;
+
+  @override
+  void initState() {
+    super.initState();
+    _nameCtrl = TextEditingController(
+      text: widget.existingCustomer?.name ?? widget.existingSupplier?.name ?? '',
+    );
+    _phoneCtrl = TextEditingController(
+      text: widget.existingCustomer?.phone ?? widget.existingSupplier?.phone ?? '',
+    );
+    _addressCtrl = TextEditingController(
+      text: widget.existingCustomer?.address ?? widget.existingSupplier?.address ?? '',
+    );
+    _emailCtrl = TextEditingController(
+      text: widget.existingCustomer?.email ?? widget.existingSupplier?.email ?? '',
+    );
+    _notesCtrl = TextEditingController(
+      text: widget.existingCustomer?.notes ?? widget.existingSupplier?.notes ?? '',
+    );
+  }
 
   @override
   void dispose() {
@@ -243,6 +349,7 @@ class _PartyFormDialogState extends State<_PartyFormDialog> {
     _phoneCtrl.dispose();
     _addressCtrl.dispose();
     _emailCtrl.dispose();
+    _notesCtrl.dispose();
     super.dispose();
   }
 
@@ -258,23 +365,29 @@ class _PartyFormDialogState extends State<_PartyFormDialog> {
     });
     try {
       final prov = context.read<PartyProvider>();
+      final sync = context.read<SyncProvider>();
       if (widget.isCustomer) {
         await prov.saveCustomer(
+          id: widget.existingCustomer?.id,
           businessId: widget.businessId,
           name: _nameCtrl.text,
           phone: _phoneCtrl.text,
           address: _addressCtrl.text,
           email: _emailCtrl.text,
+          notes: _notesCtrl.text,
         );
       } else {
         await prov.saveSupplier(
+          id: widget.existingSupplier?.id,
           businessId: widget.businessId,
           name: _nameCtrl.text,
           phone: _phoneCtrl.text,
           address: _addressCtrl.text,
           email: _emailCtrl.text,
+          notes: _notesCtrl.text,
         );
       }
+      await sync.refresh(widget.businessId);
       if (mounted) Navigator.pop(context, true);
     } catch (e) {
       if (mounted) {
@@ -288,8 +401,11 @@ class _PartyFormDialogState extends State<_PartyFormDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final title = _isEdit
+        ? (widget.isCustomer ? 'Edit Customer' : 'Edit Supplier')
+        : (widget.isCustomer ? 'Add Customer' : 'Add Supplier');
     return AlertDialog(
-      title: Text(widget.isCustomer ? 'Add Customer' : 'Add Supplier'),
+      title: Text(title),
       content: SingleChildScrollView(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -318,6 +434,13 @@ class _PartyFormDialogState extends State<_PartyFormDialog> {
               enabled: !_saving,
               keyboardType: TextInputType.emailAddress,
               decoration: const InputDecoration(labelText: 'Email (Optional)'),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _notesCtrl,
+              enabled: !_saving,
+              maxLines: 2,
+              decoration: const InputDecoration(labelText: 'Notes (Optional)'),
             ),
             if (_error != null) ...[
               const SizedBox(height: 10),

@@ -49,6 +49,7 @@ class _CreatePurchaseScreenState extends State<CreatePurchaseScreen> {
   final _taxCtrl = TextEditingController(text: '0');
   final _paidCtrl = TextEditingController();
   final _notesCtrl = TextEditingController();
+  DateTime? _dueDate;
   final String _idempotencyKey = IdGenerator.newId();
   bool _customPaid = false;
   bool _saving = false;
@@ -173,6 +174,7 @@ class _CreatePurchaseScreenState extends State<CreatePurchaseScreen> {
             paidAmount: paid,
             paymentMethod: _paymentMethod,
             notes: _notesCtrl.text.trim(),
+            dueDate: _dueDate,
             idempotencyKey: _idempotencyKey,
           );
       await inv.load(bizId);
@@ -366,6 +368,39 @@ class _CreatePurchaseScreenState extends State<CreatePurchaseScreen> {
                   keyboardType: const TextInputType.numberWithOptions(decimal: true),
                   decoration: const InputDecoration(labelText: 'Amount Paid'),
                   onChanged: (_) => setState(() => _customPaid = true),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () async {
+                          final now = DateTime.now();
+                          final picked = await showDatePicker(
+                            context: context,
+                            initialDate: _dueDate ?? now.add(const Duration(days: 7)),
+                            firstDate: DateTime(now.year - 1),
+                            lastDate: now.add(const Duration(days: 730)),
+                          );
+                          if (picked != null && mounted) {
+                            setState(() => _dueDate = picked);
+                          }
+                        },
+                        icon: const Icon(Icons.event_outlined, size: 18),
+                        label: Text(
+                          _dueDate == null
+                              ? 'Due Date (Optional)'
+                              : 'Due: ${AppFormatters.date(_dueDate!)}',
+                        ),
+                      ),
+                    ),
+                    if (_dueDate != null)
+                      IconButton(
+                        tooltip: 'Clear due date',
+                        icon: const Icon(Icons.close, size: 18),
+                        onPressed: () => setState(() => _dueDate = null),
+                      ),
+                  ],
                 ),
                 const SizedBox(height: 12),
                 Row(

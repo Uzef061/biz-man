@@ -6,6 +6,7 @@ class Customer {
     this.phone = '',
     this.address = '',
     this.email = '',
+    this.notes = '',
     this.totalPurchases = 0,
     this.totalPaid = 0,
     this.balanceDue = 0,
@@ -22,6 +23,7 @@ class Customer {
   final String phone;
   final String address;
   final String email;
+  final String notes;
   final double totalPurchases;
   final double totalPaid;
   final double balanceDue;
@@ -36,6 +38,7 @@ class Customer {
     String? phone,
     String? address,
     String? email,
+    String? notes,
     double? totalPurchases,
     double? totalPaid,
     double? balanceDue,
@@ -51,6 +54,7 @@ class Customer {
       phone: phone ?? this.phone,
       address: address ?? this.address,
       email: email ?? this.email,
+      notes: notes ?? this.notes,
       totalPurchases: totalPurchases ?? this.totalPurchases,
       totalPaid: totalPaid ?? this.totalPaid,
       balanceDue: balanceDue ?? this.balanceDue,
@@ -69,6 +73,7 @@ class Customer {
         'phone': phone,
         'address': address,
         'email': email,
+        'notes': notes,
         'total_purchases': totalPurchases,
         'total_paid': totalPaid,
         'balance_due': balanceDue,
@@ -86,6 +91,7 @@ class Customer {
         phone: map['phone'] as String? ?? '',
         address: map['address'] as String? ?? '',
         email: map['email'] as String? ?? '',
+        notes: map['notes'] as String? ?? '',
         totalPurchases: (map['total_purchases'] as num? ?? 0).toDouble(),
         totalPaid: (map['total_paid'] as num? ?? 0).toDouble(),
         balanceDue: (map['balance_due'] as num? ?? 0).toDouble(),
@@ -105,6 +111,7 @@ class Supplier {
     this.phone = '',
     this.address = '',
     this.email = '',
+    this.notes = '',
     this.totalPurchases = 0,
     this.totalPaid = 0,
     this.balanceDue = 0,
@@ -120,6 +127,7 @@ class Supplier {
   final String phone;
   final String address;
   final String email;
+  final String notes;
   final double totalPurchases;
   final double totalPaid;
   final double balanceDue;
@@ -133,6 +141,7 @@ class Supplier {
     String? phone,
     String? address,
     String? email,
+    String? notes,
     double? totalPurchases,
     double? totalPaid,
     double? balanceDue,
@@ -147,6 +156,7 @@ class Supplier {
       phone: phone ?? this.phone,
       address: address ?? this.address,
       email: email ?? this.email,
+      notes: notes ?? this.notes,
       totalPurchases: totalPurchases ?? this.totalPurchases,
       totalPaid: totalPaid ?? this.totalPaid,
       balanceDue: balanceDue ?? this.balanceDue,
@@ -164,6 +174,7 @@ class Supplier {
         'phone': phone,
         'address': address,
         'email': email,
+        'notes': notes,
         'total_purchases': totalPurchases,
         'total_paid': totalPaid,
         'balance_due': balanceDue,
@@ -180,6 +191,7 @@ class Supplier {
         phone: map['phone'] as String? ?? '',
         address: map['address'] as String? ?? '',
         email: map['email'] as String? ?? '',
+        notes: map['notes'] as String? ?? '',
         totalPurchases: (map['total_purchases'] as num? ?? 0).toDouble(),
         totalPaid: (map['total_paid'] as num? ?? 0).toDouble(),
         balanceDue: (map['balance_due'] as num? ?? 0).toDouble(),

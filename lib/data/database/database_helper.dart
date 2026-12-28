@@ -7,7 +7,7 @@ class DatabaseHelper {
   DatabaseHelper._();
 
   static final DatabaseHelper instance = DatabaseHelper._();
-  static const int _dbVersion = 1;
+  static const int _dbVersion = 2;
   static const String _dbName = 'biz_manager.db';
 
   Database? _database;
@@ -44,8 +44,26 @@ class DatabaseHelper {
     int oldVersion,
     int newVersion,
   ) async {
-    // Version 1 is the initial schema. Add version-gated ALTER/CREATE
-    // statements here whenever _dbVersion is incremented.
+    if (oldVersion < 2) {
+      await _addColumnIfMissing(db, 'customers', 'notes', "TEXT NOT NULL DEFAULT ''");
+      await _addColumnIfMissing(db, 'suppliers', 'notes', "TEXT NOT NULL DEFAULT ''");
+      await _addColumnIfMissing(db, 'sales', 'store_credit_applied', 'REAL NOT NULL DEFAULT 0');
+      await _addColumnIfMissing(db, 'expenses', 'is_voided', 'INTEGER NOT NULL DEFAULT 0');
+      await _addColumnIfMissing(db, 'expenses', 'void_reason', "TEXT NOT NULL DEFAULT ''");
+    }
+  }
+
+  static Future<void> _addColumnIfMissing(
+    Database db,
+    String table,
+    String column,
+    String definition,
+  ) async {
+    final info = await db.rawQuery('PRAGMA table_info($table)');
+    final exists = info.any((r) => r['name'] == column);
+    if (!exists) {
+      await db.execute('ALTER TABLE $table ADD COLUMN $column $definition');
+    }
   }
 
   Future<void> close() async {
@@ -174,6 +192,7 @@ class DatabaseHelper {
         total_paid REAL NOT NULL DEFAULT 0,
         balance_due REAL NOT NULL DEFAULT 0,
         store_credit REAL NOT NULL DEFAULT 0,
+        notes TEXT NOT NULL DEFAULT '',
         version INTEGER NOT NULL DEFAULT 1,
         sync_status TEXT NOT NULL DEFAULT 'pending',
         created_at TEXT NOT NULL,
@@ -192,6 +211,7 @@ class DatabaseHelper {
         total_purchases REAL NOT NULL DEFAULT 0,
         total_paid REAL NOT NULL DEFAULT 0,
         balance_due REAL NOT NULL DEFAULT 0,
+        notes TEXT NOT NULL DEFAULT '',
         version INTEGER NOT NULL DEFAULT 1,
         sync_status TEXT NOT NULL DEFAULT 'pending',
         created_at TEXT NOT NULL,
@@ -212,6 +232,7 @@ class DatabaseHelper {
         tax_amount REAL NOT NULL DEFAULT 0,
         total_amount REAL NOT NULL,
         paid_amount REAL NOT NULL DEFAULT 0,
+        store_credit_applied REAL NOT NULL DEFAULT 0,
         due_amount REAL NOT NULL DEFAULT 0,
         cogs_total REAL NOT NULL DEFAULT 0,
         payment_method TEXT NOT NULL DEFAULT 'cash',
@@ -363,6 +384,8 @@ class DatabaseHelper {
         expense_date TEXT NOT NULL,
         payment_method TEXT NOT NULL DEFAULT 'cash',
         description TEXT NOT NULL DEFAULT '',
+        is_voided INTEGER NOT NULL DEFAULT 0,
+        void_reason TEXT NOT NULL DEFAULT '',
         version INTEGER NOT NULL DEFAULT 1,
         sync_status TEXT NOT NULL DEFAULT 'pending',
         created_at TEXT NOT NULL,

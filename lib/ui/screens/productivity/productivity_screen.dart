@@ -130,7 +130,19 @@ class _ProductivityScreenState extends State<ProductivityScreen>
                               contentPadding: EdgeInsets.zero,
                               leading: Checkbox(
                                 value: r.isCompleted,
-                                onChanged: (_) => prod.toggleReminder(bizId, r),
+                                onChanged: (_) async {
+                                  final next = await prod.toggleReminder(bizId, r);
+                                  if (!context.mounted) return;
+                                  if (next != null) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      SnackBar(
+                                        content: Text(
+                                          'Completed. Next scheduled for ${AppFormatters.dateTime(next.dueAt)}.',
+                                        ),
+                                      ),
+                                    );
+                                  }
+                                },
                               ),
                               title: Text(
                                 r.title,
@@ -143,6 +155,7 @@ class _ProductivityScreenState extends State<ProductivityScreen>
                               ),
                               subtitle: Text(
                                 '${AppFormatters.dateTime(r.dueAt)} • ${r.category}'
+                                '${r.isRepeating ? ' • Repeats ${r.repeatFrequency}' : ''}'
                                 '${r.priority == 'high' ? ' • HIGH' : ''}',
                                 style: TextStyle(
                                   fontSize: 11,
@@ -466,6 +479,7 @@ class _ReminderFormDialogState extends State<_ReminderFormDialog> {
                       DropdownMenuItem(value: 'daily', child: Text('Daily')),
                       DropdownMenuItem(value: 'weekly', child: Text('Weekly')),
                       DropdownMenuItem(value: 'monthly', child: Text('Monthly')),
+                      DropdownMenuItem(value: 'yearly', child: Text('Yearly')),
                     ],
                     onChanged: _saving ? null : (v) { if (v != null) setState(() => _repeat = v); },
                   ),

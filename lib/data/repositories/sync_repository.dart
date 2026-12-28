@@ -2,6 +2,7 @@ import 'package:connectivity_plus/connectivity_plus.dart';
 import '../../domain/models/sync_item.dart';
 import '../database/database_helper.dart';
 import '../services/preferences_service.dart';
+import '../services/secure_token_service.dart';
 import '../services/sync_api_client.dart';
 
 class SyncRunSummary {
@@ -23,13 +24,16 @@ class SyncRepository {
     DatabaseHelper? dbHelper,
     SyncApiClient? apiClient,
     PreferencesService? prefs,
+    SecureTokenService? tokenService,
   })  : _dbHelper = dbHelper ?? DatabaseHelper.instance,
         _apiClient = apiClient ?? SyncApiClient(),
-        _prefs = prefs ?? PreferencesService.instance;
+        _prefs = prefs ?? PreferencesService.instance,
+        _tokenService = tokenService ?? SecureTokenService.instance;
 
   final DatabaseHelper _dbHelper;
   final SyncApiClient _apiClient;
   final PreferencesService _prefs;
+  final SecureTokenService _tokenService;
 
   Future<List<SyncItem>> getPendingItems(String businessId) async {
     final db = await _dbHelper.database;
@@ -86,10 +90,11 @@ class SyncRepository {
     }
 
     final baseUrl = await _prefs.getSyncBaseUrl();
+    final token = bearerToken ?? await _tokenService.readSyncBearerToken();
     final result = await _apiClient.pushBatch(
       baseUrl: baseUrl,
       items: pending,
-      bearerToken: bearerToken,
+      bearerToken: token,
     );
 
     final db = await _dbHelper.database;

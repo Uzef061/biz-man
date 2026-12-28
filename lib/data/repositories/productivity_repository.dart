@@ -48,6 +48,59 @@ class ProductivityRepository {
     );
   }
 
+  /// Marks a reminder completed inside a transaction, preserves the completed
+  /// row as history, and automatically schedules the next occurrence when the
+  /// reminder repeats (preventing duplicate uncompleted recurrences).
+  Future<ReminderItem?> completeAndRescheduleReminder(ReminderItem item) async {
+    final db = await _dbHelper.database;
+    final now = DateTime.now();
+
+    return db.transaction((txn) async {
+      await txn.update(
+        'reminders',
+        {
+          'is_completed': 1,
+          'updated_at': now.toIso8601String(),
+        },
+        where: 'id = ?',
+        whereArgs: [item.id],
+      );
+
+      if (!item.isRepeating) return null;
+
+      final nextDue = ReminderItem.nextOccurrence(item.dueAt, item.repeatFrequency);
+      if (nextDue == null) return null;
+
+      // Guard against duplicate recurrence with the same business, title and due timestamp.
+      final existing = await txn.query(
+        'reminders',
+        columns: ['id'],
+        where: 'business_id = ? AND title = ? AND due_at = ? AND is_completed = 0',
+        whereArgs: [item.businessId, item.title, nextDue.toIso8601String()],
+        limit: 1,
+      );
+      if (existing.isNotEmpty) return null;
+
+      final next = ReminderItem(
+        id: IdGenerator.newId(),
+        businessId: item.businessId,
+        title: item.title,
+        description: item.description,
+        dueAt: nextDue,
+        priority: item.priority,
+        category: item.category,
+        linkedType: item.linkedType,
+        linkedId: item.linkedId,
+        repeatFrequency: item.repeatFrequency,
+        isCompleted: false,
+        createdAt: now,
+        updatedAt: now,
+      );
+      await txn.insert('reminders', next.toMap());
+      return next;
+    });
+  }
+
   Future<void> postponeReminder(String id, DateTime newDueAt) async {
     final db = await _dbHelper.database;
     await db.update(

@@ -68,7 +68,7 @@ class OperationsProvider extends ChangeNotifier {
   double get todayExpenses {
     final start = AppFormatters.startOfDay(DateTime.now());
     return _expenses
-        .where((e) => !e.expenseDate.isBefore(start))
+        .where((e) => !e.isVoided && !e.expenseDate.isBefore(start))
         .fold(0, (a, b) => a + b.amount);
   }
 
@@ -146,6 +146,7 @@ class OperationsProvider extends ChangeNotifier {
     required List<SaleLineDraft> items,
     double discountAmount = 0,
     double taxAmount = 0,
+    double storeCreditApplied = 0,
     required double paidAmount,
     required String paymentMethod,
     String notes = '',
@@ -161,6 +162,7 @@ class OperationsProvider extends ChangeNotifier {
       items: items,
       discountAmount: discountAmount,
       taxAmount: taxAmount,
+      storeCreditApplied: storeCreditApplied,
       paidAmount: paidAmount,
       paymentMethod: paymentMethod,
       notes: notes,
@@ -261,6 +263,42 @@ class OperationsProvider extends ChangeNotifier {
       expenseDate: expenseDate,
       paymentMethod: paymentMethod,
       description: description,
+      idempotencyKey: idempotencyKey,
+    );
+    await loadAll(businessId);
+    return exp;
+  }
+
+  Future<Expense> updateExpenseMetadata({
+    required String businessId,
+    required String expenseId,
+    required String category,
+    required DateTime expenseDate,
+    String description = '',
+    String? idempotencyKey,
+  }) async {
+    final exp = await _txRepo.updateExpenseMetadata(
+      businessId: businessId,
+      expenseId: expenseId,
+      category: category,
+      expenseDate: expenseDate,
+      description: description,
+      idempotencyKey: idempotencyKey,
+    );
+    await loadAll(businessId);
+    return exp;
+  }
+
+  Future<Expense> voidExpense({
+    required String businessId,
+    required String expenseId,
+    String reason = '',
+    String? idempotencyKey,
+  }) async {
+    final exp = await _txRepo.voidExpense(
+      businessId: businessId,
+      expenseId: expenseId,
+      reason: reason,
       idempotencyKey: idempotencyKey,
     );
     await loadAll(businessId);

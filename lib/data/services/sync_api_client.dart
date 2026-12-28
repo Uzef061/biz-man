@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import '../../domain/models/sync_item.dart';
 
@@ -14,32 +15,99 @@ class SyncPushResult {
   final String? generalError;
 }
 
-/// REST API-ready synchronization adapter.
-/// Replace or point [baseUrl] at your backend endpoint supporting
-/// `POST /sync/batch` for idempotent upsert/delete processing.
+class SyncUrlValidationResult {
+  const SyncUrlValidationResult({this.uri, this.error});
+
+  final Uri? uri;
+  final String? error;
+
+  bool get isValid => uri != null && error == null;
+}
+
+/// REST API-ready synchronization adapter with strict HTTPS enforcement.
 class SyncApiClient {
   SyncApiClient({http.Client? client}) : _client = client ?? http.Client();
 
   final http.Client _client;
 
+  static const Set<String> _loopbackHosts = {
+    'localhost',
+    '127.0.0.1',
+    '::1',
+    '10.0.2.2', // Android emulator host loopback
+  };
+
+  /// Validates a sync endpoint URL.
+  /// - Empty URL is rejected.
+  /// - Remote hosts MUST use `https://`.
+  /// - Plain `http://` is permitted ONLY for loopback hosts when [allowLocalHttp]
+  ///   is true (defaults to [kDebugMode]).
+  /// - Rejects malformed URLs, missing hosts, embedded credentials, and unsupported schemes.
+  static SyncUrlValidationResult validateEndpointUrl(
+    String raw, {
+    bool allowLocalHttp = kDebugMode,
+  }) {
+    final trimmed = raw.trim().replaceAll(RegExp(r'/+$'), '');
+    if (trimmed.isEmpty) {
+      return const SyncUrlValidationResult(
+        error:
+            'Cloud API endpoint is not configured. Configure an HTTPS REST endpoint in '
+            'Settings > Cloud Sync API Endpoint. All changes remain safely stored locally.',
+      );
+    }
+
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || !uri.hasScheme || !uri.hasAuthority || uri.host.isEmpty) {
+      return const SyncUrlValidationResult(
+        error: 'Enter a valid absolute URL (e.g. https://api.yourdomain.com).',
+      );
+    }
+    if (uri.userInfo.isNotEmpty) {
+      return const SyncUrlValidationResult(
+        error: 'Do not embed usernames or passwords inside the server URL.',
+      );
+    }
+    final scheme = uri.scheme.toLowerCase();
+    final isLoopback = _loopbackHosts.contains(uri.host.toLowerCase());
+    if (scheme == 'https') {
+      return SyncUrlValidationResult(uri: uri);
+    }
+    if (scheme == 'http' && isLoopback && allowLocalHttp) {
+      return SyncUrlValidationResult(uri: uri);
+    }
+    if (scheme == 'http') {
+      return SyncUrlValidationResult(
+        error: isLoopback
+            ? 'HTTP localhost endpoints are allowed only in debug builds. Use HTTPS.'
+            : 'Insecure HTTP endpoints are blocked. Use HTTPS for remote sync servers.',
+      );
+    }
+    return const SyncUrlValidationResult(
+      error: 'Unsupported URL scheme. Only HTTPS is allowed.',
+    );
+  }
+
   Future<SyncPushResult> pushBatch({
     required String baseUrl,
     required List<SyncItem> items,
     String? bearerToken,
+    bool allowLocalHttp = kDebugMode,
   }) async {
-    final trimmed = baseUrl.trim().replaceAll(RegExp(r'/$'), '');
-    if (trimmed.isEmpty) {
-      return const SyncPushResult(
-        syncedIds: [],
-        errorsById: {},
-        generalError:
-            'Cloud API endpoint is not configured. Configure a REST endpoint in '
-            'Settings > Backup & Sync. All changes remain safely stored locally.',
+    final validation = validateEndpointUrl(
+      baseUrl,
+      allowLocalHttp: allowLocalHttp,
+    );
+    if (!validation.isValid) {
+      return SyncPushResult(
+        syncedIds: const [],
+        errorsById: const {},
+        generalError: validation.error,
       );
     }
 
     try {
-      final uri = Uri.parse('$trimmed/sync/batch');
+      final base = validation.uri!.toString().replaceAll(RegExp(r'/+$'), '');
+      final uri = Uri.parse('$base/sync/batch');
       final headers = <String, String>{
         'Content-Type': 'application/json',
         if (bearerToken != null && bearerToken.isNotEmpty)
@@ -85,7 +153,7 @@ class SyncApiClient {
       return SyncPushResult(
         syncedIds: const [],
         errorsById: const {},
-        generalError: 'Sync failed: $e',
+        generalError: 'Sync failed: ${e.runtimeType}',
       );
     }
   }

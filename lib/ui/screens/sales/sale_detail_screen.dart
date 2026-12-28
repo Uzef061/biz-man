@@ -77,6 +77,32 @@ class SaleDetailScreen extends StatelessWidget {
                 const SizedBox(height: 4),
                 Text('Date: ${AppFormatters.dateTime(sale.saleDate)}'),
                 Text('Payment Method: ${sale.paymentMethod.toUpperCase()}'),
+                if (sale.dueDate != null) ...[
+                  const SizedBox(height: 4),
+                  Row(
+                    children: [
+                      Text('Due Date: ${AppFormatters.date(sale.dueDate!)}'),
+                      if (sale.isOverdue) ...[
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: AppColors.error.withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: const Text(
+                            'OVERDUE',
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w700,
+                              color: AppColors.error,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ],
                 if (sale.notes.isNotEmpty) ...[
                   const SizedBox(height: 6),
                   Text('Notes: ${sale.notes}'),
@@ -117,6 +143,8 @@ class SaleDetailScreen extends StatelessWidget {
                   _row('Tax', AppFormatters.currency(sale.taxAmount, currencyCode: cur)),
                 const Divider(height: 14),
                 _row('Total', AppFormatters.currency(sale.totalAmount, currencyCode: cur), bold: true),
+                if (sale.storeCreditApplied > 0)
+                  _row('Store Credit Applied', AppFormatters.currency(sale.storeCreditApplied, currencyCode: cur)),
                 _row('Paid', AppFormatters.currency(sale.paidAmount, currencyCode: cur)),
                 _row('Balance Due', AppFormatters.currency(sale.dueAmount, currencyCode: cur)),
                 const Divider(height: 14),

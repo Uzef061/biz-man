@@ -81,13 +81,30 @@ class ProductivityProvider extends ChangeNotifier {
     await load(item.businessId);
   }
 
-  Future<void> toggleReminder(String businessId, ReminderItem item) async {
-    final next = !item.isCompleted;
-    await _repo.toggleReminderCompleted(item.id, next);
-    if (next) {
+  Future<ReminderItem?> toggleReminder(String businessId, ReminderItem item) async {
+    final completing = !item.isCompleted;
+    ReminderItem? nextScheduled;
+    if (completing) {
+      nextScheduled = await _repo.completeAndRescheduleReminder(item);
       await _notifService.cancel(item.id.hashCode.abs() % 100000);
+      if (nextScheduled != null) {
+        final enabled = await _prefs.getNotificationsEnabled();
+        if (enabled) {
+          await _notifService.scheduleReminder(
+            id: nextScheduled.id.hashCode.abs() % 100000,
+            title: nextScheduled.title,
+            body: nextScheduled.description.isEmpty
+                ? 'Repeating reminder due'
+                : nextScheduled.description,
+            scheduledAt: nextScheduled.dueAt,
+          );
+        }
+      }
+    } else {
+      await _repo.toggleReminderCompleted(item.id, false);
     }
     await load(businessId);
+    return nextScheduled;
   }
 
   Future<void> postponeReminder(

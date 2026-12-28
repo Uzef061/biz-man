@@ -46,6 +46,32 @@ class PurchaseDetailScreen extends StatelessWidget {
                 const SizedBox(height: 4),
                 Text('Date: ${AppFormatters.date(purchase.purchaseDate)}'),
                 Text('Payment: ${purchase.paymentMethod.toUpperCase()} (${purchase.paymentStatus.toUpperCase()})'),
+                if (purchase.dueDate != null) ...[
+                  const SizedBox(height: 4),
+                  Row(
+                    children: [
+                      Text('Due Date: ${AppFormatters.date(purchase.dueDate!)}'),
+                      if (purchase.isOverdue) ...[
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: AppColors.error.withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: const Text(
+                            'OVERDUE',
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w700,
+                              color: AppColors.error,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ],
               ],
             ),
           ),

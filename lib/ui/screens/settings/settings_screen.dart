@@ -76,6 +76,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
+  Future<void> _editSyncToken() async {
+    final hasToken = context.read<SyncProvider>().hasBearerToken;
+    final result = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _EditSyncTokenDialog(hasExistingToken: hasToken),
+    );
+    if (result != null && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            result == 'cleared'
+                ? 'Sync bearer token removed from secure storage.'
+                : 'Sync bearer token saved securely.',
+          ),
+        ),
+      );
+    }
+  }
+
   Future<void> _exportSalesCsv() async {
     final sales = context.read<OperationsProvider>().sales;
     if (sales.isEmpty) {
@@ -210,6 +230,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
                 trailing: const Icon(Icons.edit_outlined, size: 18),
                 onTap: _editSyncUrl,
+              ),
+              const Divider(),
+              ListTile(
+                leading: const Icon(Icons.vpn_key_outlined),
+                title: const Text('Sync Bearer Token'),
+                subtitle: Text(
+                  sync.hasBearerToken
+                      ? 'Stored securely (Keystore / Keychain)'
+                      : 'Not configured (optional)',
+                ),
+                trailing: const Icon(Icons.edit_outlined, size: 18),
+                onTap: _editSyncToken,
               ),
               const Divider(),
               ListTile(
@@ -509,6 +541,13 @@ class _EditSyncUrlDialogState extends State<_EditSyncUrlDialog> {
     try {
       await context.read<SyncProvider>().setBaseUrl(_ctrl.text);
       if (mounted) Navigator.pop(context, true);
+    } on FormatException catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = e.message;
+          _saving = false;
+        });
+      }
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -525,13 +564,17 @@ class _EditSyncUrlDialogState extends State<_EditSyncUrlDialog> {
       title: const Text('Cloud Sync API Endpoint'),
       content: Column(
         mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           TextField(
             controller: _ctrl,
             enabled: !_saving,
+            keyboardType: TextInputType.url,
             decoration: const InputDecoration(
               labelText: 'REST API Base URL',
               hintText: 'https://api.yourdomain.com',
+              helperText: 'HTTPS is required for remote servers.',
+              helperMaxLines: 2,
             ),
           ),
           if (_error != null) ...[
@@ -544,6 +587,123 @@ class _EditSyncUrlDialogState extends State<_EditSyncUrlDialog> {
         TextButton(onPressed: _saving ? null : () => Navigator.pop(context, false), child: const Text('Cancel')),
         ElevatedButton(
           onPressed: _saving ? null : _submit,
+          child: _saving
+              ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+              : const Text('Save'),
+        ),
+      ],
+    );
+  }
+}
+
+class _EditSyncTokenDialog extends StatefulWidget {
+  const _EditSyncTokenDialog({required this.hasExistingToken});
+  final bool hasExistingToken;
+
+  @override
+  State<_EditSyncTokenDialog> createState() => _EditSyncTokenDialogState();
+}
+
+class _EditSyncTokenDialogState extends State<_EditSyncTokenDialog> {
+  final _ctrl = TextEditingController();
+  bool _obscure = true;
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    if (_saving) return;
+    final token = _ctrl.text.trim();
+    if (token.isEmpty) {
+      setState(() => _error = 'Enter a bearer token or tap Clear to remove.');
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await context.read<SyncProvider>().saveBearerToken(token);
+      if (mounted) Navigator.pop(context, 'saved');
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = 'Failed to save token securely: ${e.runtimeType}';
+          _saving = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _clear() async {
+    if (_saving) return;
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await context.read<SyncProvider>().clearBearerToken();
+      if (mounted) Navigator.pop(context, 'cleared');
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = 'Failed to clear token: ${e.runtimeType}';
+          _saving = false;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Sync Bearer Token'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            widget.hasExistingToken
+                ? 'A token is currently stored in secure device storage. Enter a new token to replace it, or clear it.'
+                : 'Store an optional REST API bearer token in secure device storage (never saved in SharedPreferences).',
+            style: const TextStyle(fontSize: 12),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: _ctrl,
+            enabled: !_saving,
+            obscureText: _obscure,
+            enableSuggestions: false,
+            autocorrect: false,
+            decoration: InputDecoration(
+              labelText: 'Bearer Token',
+              suffixIcon: IconButton(
+                icon: Icon(_obscure ? Icons.visibility_outlined : Icons.visibility_off_outlined),
+                onPressed: () => setState(() => _obscure = !_obscure),
+              ),
+            ),
+          ),
+          if (_error != null) ...[
+            const SizedBox(height: 8),
+            Text(_error!, style: const TextStyle(color: AppColors.error, fontSize: 12)),
+          ],
+        ],
+      ),
+      actions: [
+        if (widget.hasExistingToken)
+          TextButton(
+            onPressed: _saving ? null : _clear,
+            style: TextButton.styleFrom(foregroundColor: AppColors.error),
+            child: const Text('Clear'),
+          ),
+        TextButton(onPressed: _saving ? null : () => Navigator.pop(context), child: const Text('Cancel')),
+        ElevatedButton(
+          onPressed: _saving ? null : _save,
           child: _saving
               ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
               : const Text('Save'),
