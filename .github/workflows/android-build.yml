@@ -130,39 +130,96 @@ jobs:
           TARGET="android/app/google-services.json"
 
           if [ -z "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
+            echo "Safe diagnostics:"
+            echo "  empty: true"
+            echo "  outside_standard_base64_alphabet: false"
+            echo "  length_divisible_by_4: true"
+            echo "  valid_padding: false"
             echo "ERROR: Repository secret GOOGLE_SERVICES_JSON_BASE64 is missing or empty."
             exit 1
           fi
 
-          # Strip whitespace/newlines (e.g. from Windows Base64 output) and decode privately.
-          if ! printf '%s' "${GOOGLE_SERVICES_JSON_BASE64}" | tr -d '[:space:]' | base64 --decode > "${TARGET}"; then
-            rm -f "${TARGET}"
-            echo "ERROR: Failed to decode GOOGLE_SERVICES_JSON_BASE64."
-            exit 1
-          fi
-          chmod 600 "${TARGET}"
-
-          if [ ! -s "${TARGET}" ]; then
-            rm -f "${TARGET}"
-            echo "ERROR: Decoded ${TARGET} is empty."
-            exit 1
-          fi
-
-          # Validate JSON structure and required Android package name without printing file contents.
+          # Validate strictly with Python's base64 module (validate=True) and decode into target.
+          # Never print the secret value, any substring of it, or decoded JSON contents.
           python3 - <<'PYEOF'
-          import json, sys
+          import base64
+          import binascii
+          import json
+          import os
+          import re
+          import sys
 
           target = "android/app/google-services.json"
           expected_pkg = "com.bizmanager.biz_manager"
+
+          raw = os.environ.get("GOOGLE_SERVICES_JSON_BASE64", "")
+          # Strip only accidental ASCII whitespace/line breaks without altering Base64 data.
+          cleaned = re.sub(r"[ \t\r\n]+", "", raw)
+
+          is_empty = len(cleaned) == 0
+          has_non_base64 = bool(re.search(r"[^A-Za-z0-9+/=]", cleaned))
+          length_mod4_ok = (len(cleaned) % 4) == 0
+          padding_ok = (
+              not is_empty
+              and bool(re.fullmatch(r"[^=]*={0,2}", cleaned))
+          )
+
+          print("Safe diagnostics:")
+          print(f"  empty: {str(is_empty).lower()}")
+          print(f"  outside_standard_base64_alphabet: {str(has_non_base64).lower()}")
+          print(f"  length_divisible_by_4: {str(length_mod4_ok).lower()}")
+          print(f"  valid_padding: {str(padding_ok).lower()}")
+
+          if is_empty:
+              print("ERROR: GOOGLE_SERVICES_JSON_BASE64 is empty after stripping whitespace.")
+              sys.exit(1)
+
+          defects = []
+          if raw.startswith("\ufeff") or "\ufeff" in cleaned:
+              defects.append("contains a UTF-8 BOM character")
+          if "-----BEGIN" in raw or "BEGINCERTIFICATE" in cleaned or "ENDCERTIFICATE" in cleaned:
+              defects.append("contains PEM headers (e.g. from certutil -encode)")
+          if cleaned.startswith("{"):
+              defects.append("starts with '{' (looks like raw JSON instead of Base64)")
+          if any(ch in cleaned for ch in ("'", '"')):
+              defects.append("contains quote characters")
+          if any(ch in cleaned for ch in ("-", "_")):
+              defects.append("uses URL-safe Base64 characters ('-' or '_') instead of standard ('+' or '/')")
+          if has_non_base64 and not defects:
+              defects.append("contains characters outside the standard Base64 alphabet [A-Za-z0-9+/=]")
+          if not length_mod4_ok:
+              defects.append(f"length ({len(cleaned)}) is not divisible by 4")
+          if not padding_ok:
+              defects.append("invalid '=' padding (padding may only appear as 0-2 '=' at the end)")
+
+          if defects:
+              print("ERROR: Invalid GOOGLE_SERVICES_JSON_BASE64: " + "; ".join(defects) + ".")
+              sys.exit(1)
+
           try:
-              with open(target, "r", encoding="utf-8") as f:
-                  data = json.load(f)
+              decoded = base64.b64decode(cleaned, validate=True)
+          except (binascii.Error, ValueError):
+              print("ERROR: GOOGLE_SERVICES_JSON_BASE64 failed strict base64.b64decode(..., validate=True) check.")
+              sys.exit(1)
+
+          if not decoded:
+              print("ERROR: Decoded google-services.json is empty.")
+              sys.exit(1)
+
+          with open(target, "wb") as f:
+              f.write(decoded)
+          os.chmod(target, 0o600)
+
+          try:
+              data = json.loads(decoded.decode("utf-8"))
           except Exception:
-              print("ERROR: Decoded google-services.json is not valid JSON.")
+              os.remove(target)
+              print("ERROR: Decoded google-services.json is not valid UTF-8 JSON.")
               sys.exit(1)
 
           clients = data.get("client")
           if not isinstance(clients, list) or not clients:
+              os.remove(target)
               print("ERROR: google-services.json does not contain any client entries.")
               sys.exit(1)
 
@@ -174,9 +231,11 @@ jobs:
               if isinstance(c, dict)
           ]
           if expected_pkg not in packages:
+              os.remove(target)
               print(f"ERROR: Package name '{expected_pkg}' not found in google-services.json.")
               sys.exit(1)
 
+          print(f"Verified GOOGLE_SERVICES_JSON_BASE64 (standard Base64, length={len(cleaned)}).")
           print(f"Verified google-services.json exists, is valid JSON, and matches package '{expected_pkg}'.")
           PYEOF
 
