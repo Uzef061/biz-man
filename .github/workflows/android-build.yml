@@ -145,6 +145,41 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Print Android signing certificate fingerprints
+        id: fingerprints
+        if: success()
+        shell: bash
+        env:
+          # Override 8G local heap in android/gradle.properties for Ubuntu CI runners.
+          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx2g -Dorg.gradle.daemon=false"
+        run: |
+          set -euo pipefail
+          # Capture signingReport privately and output ONLY Variant, Config, SHA1, and SHA-256 lines.
+          # Never print keystore paths, aliases, passwords, private keys, or raw Gradle output.
+          if ! REPORT="$(cd android && ./gradlew :app:signingReport --no-daemon --console=plain 2>/dev/null)"; then
+            echo "ERROR: Gradle :app:signingReport failed."
+            exit 1
+          fi
+
+          FILTERED="$(printf '%s\n' "${REPORT}" | awk '
+            /^Variant: / {
+              keep = ($0 ~ /^Variant: (debug|release)$/)
+              if (keep && printed) print ""
+              if (keep) printed = 1
+            }
+            keep && /^(Variant|Config|SHA1|SHA-256): / { print }
+          ')"
+
+          if [ -z "${FILTERED}" ] || ! printf '%s\n' "${FILTERED}" | grep -q '^SHA1: ' || ! printf '%s\n' "${FILTERED}" | grep -q '^SHA-256: '; then
+            echo "ERROR: Could not extract SHA-1 and SHA-256 fingerprints from :app:signingReport."
+            exit 1
+          fi
+
+          echo "=== Android Signing Certificate Fingerprints (SHA-1 / SHA-256) ==="
+          printf '%s\n' "${FILTERED}"
+          echo "=================================================================="
+          printf '%s\n' "${FILTERED}" > "${RUNNER_TEMP}/android-fingerprints.txt"
+
       - name: Upload diagnostic logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -171,6 +206,7 @@ jobs:
             echo "| \`flutter analyze\` | ${{ steps.analyze.outcome || 'skipped' }} |"
             echo "| \`flutter test\` | ${{ steps.test.outcome || 'skipped' }} |"
             echo "| \`flutter build apk --release\` | ${{ steps.build.outcome || 'skipped' }} |"
+            echo "| Signing fingerprints | ${{ steps.fingerprints.outcome || 'skipped' }} |"
             echo ""
             if [ -s build/app/outputs/flutter-apk/app-release.apk ]; then
               APK_SIZE=$(du -h build/app/outputs/flutter-apk/app-release.apk | cut -f1)
@@ -178,5 +214,13 @@ jobs:
               echo "Download from the **Artifacts** section as \`bizmanager-release-apk\`."
             else
               echo "No APK was generated. Inspect the failed step log or download \`bizmanager-build-logs\` from **Artifacts**."
+            fi
+            if [ -s "${RUNNER_TEMP}/android-fingerprints.txt" ]; then
+              echo ""
+              echo "### Android Signing Certificate Fingerprints (for Firebase)"
+              echo ""
+              echo '```text'
+              cat "${RUNNER_TEMP}/android-fingerprints.txt"
+              echo '```'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
