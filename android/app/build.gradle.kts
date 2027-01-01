@@ -1,3 +1,6 @@
+import java.util.Properties
+import com.android.build.api.dsl.ApplicationExtension
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
@@ -13,7 +16,7 @@ if (file("google-services.json").exists()) {
 
 // Resolve persistent release signing from environment variables (GitHub Actions)
 // or android/key.properties (optional local builds). Never fall back to debug keys.
-val keystoreProps = java.util.Properties()
+val keystoreProps = Properties()
 val keystorePropsFile = rootProject.file("key.properties")
 if (keystorePropsFile.exists()) {
     keystorePropsFile.inputStream().use { keystoreProps.load(it) }
@@ -47,7 +50,7 @@ val isReleaseBuildRequested = gradle.startParameter.taskNames.any { taskName ->
             lower.contains("install"))
 }
 
-android {
+extensions.configure<ApplicationExtension> {
     namespace = "com.bizmanager.biz_manager"
     compileSdk = 37
     ndkVersion = flutter.ndkVersion
