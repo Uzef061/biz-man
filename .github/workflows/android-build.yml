@@ -380,6 +380,8 @@ jobs:
           echo "  UNLOCKING_SECRET_SOURCE: ${VALIDATED_PASSWORD_SOURCE}"
           echo "  STORE_PASSWORD_VALID: true"
 
+          LIST_OUT="$(keytool -list -keystore "${KEYSTORE_PATH}" -storepass:env BIZMANAGER_VALIDATED_PASSWORD 2>&1)"
+
           # Extract only safe standard keystore type token if present.
           DETECTED_TYPE="$(printf '%s\n' "${LIST_OUT}" | sed -n 's/^Keystore type: *\([A-Za-z0-9]*\).*/\1/p' | head -n 1 || true)"
           case "${DETECTED_TYPE}" in
