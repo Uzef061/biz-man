@@ -19,6 +19,7 @@ import 'package:biz_manager/ui/providers/auth_provider.dart';
 import 'package:firebase_auth/firebase_auth.dart' hide AuthProvider;
 import 'package:flutter/foundation.dart'
     show TargetPlatform, debugDefaultTargetPlatformOverride;
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:http/http.dart' as http;
@@ -388,6 +389,109 @@ void main() {
       );
       await syncRepo.syncNow(biz.id);
       expect(capturedAuthHeader, 'Bearer firebase-id-token-refreshed');
+    });
+
+    test('Google Sign-In error mapping distinguishes genuine cancel from reauth, config, network, platform, and redacts tokens', () async {
+      // Genuine user cancel
+      final genuineCancel = AuthService.mapGoogleSignInException(
+        const GoogleSignInException(
+          code: GoogleSignInExceptionCode.canceled,
+          description: 'User canceled the sign-in flow.',
+        ),
+      );
+      expect(genuineCancel.cancelled, isTrue);
+      expect(genuineCancel.failureKind, AuthFailureKind.cancelled);
+
+      // Android Credential Manager [16] Account reauth failed disguised as canceled
+      final reauthCancel = AuthService.mapGoogleSignInException(
+        const GoogleSignInException(
+          code: GoogleSignInExceptionCode.canceled,
+          description: '[16] Account reauth failed.',
+        ),
+      );
+      expect(reauthCancel.cancelled, isFalse);
+      expect(reauthCancel.failureKind, AuthFailureKind.configurationError);
+      expect(reauthCancel.error, contains('SHA-1/SHA-256'));
+
+      // [28444] Developer console error disguised as canceled
+      final devConsole = AuthService.mapGoogleSignInException(
+        const GoogleSignInException(
+          code: GoogleSignInExceptionCode.canceled,
+          description: '[28444] Developer console is not set up correctly.',
+        ),
+      );
+      expect(devConsole.cancelled, isFalse);
+      expect(devConsole.failureKind, AuthFailureKind.configurationError);
+
+      // Network error disguised as canceled
+      final netCancel = AuthService.mapGoogleSignInException(
+        const GoogleSignInException(
+          code: GoogleSignInExceptionCode.canceled,
+          description: 'Network connection timed out',
+        ),
+      );
+      expect(netCancel.cancelled, isFalse);
+      expect(netCancel.failureKind, AuthFailureKind.networkError);
+
+      // Config / UI / interrupted errors
+      expect(
+        AuthService.mapGoogleSignInException(
+          const GoogleSignInException(
+            code: GoogleSignInExceptionCode.clientConfigurationError,
+            description: 'serverClientId must be provided on Android',
+          ),
+        ).failureKind,
+        AuthFailureKind.configurationError,
+      );
+      expect(
+        AuthService.mapGoogleSignInException(
+          const GoogleSignInException(
+            code: GoogleSignInExceptionCode.uiUnavailable,
+          ),
+        ).failureKind,
+        AuthFailureKind.platformError,
+      );
+      expect(
+        AuthService.mapGoogleSignInException(
+          const GoogleSignInException(
+            code: GoogleSignInExceptionCode.interrupted,
+          ),
+        ).failureKind,
+        AuthFailureKind.platformError,
+      );
+
+      // PlatformException & StateError through AuthService.signInWithGoogle()
+      authAdapter.configured = true;
+      authAdapter.nextError = PlatformException(
+        code: 'sign_in_failed',
+        message: 'Unexpected Android error',
+      );
+      final platRes = await authService.signInWithGoogle();
+      expect(platRes.cancelled, isFalse);
+      expect(platRes.failureKind, AuthFailureKind.platformError);
+      expect(platRes.error, contains('sign_in_failed'));
+
+      authAdapter.nextError = StateError('Google Sign-In did not return an ID token.');
+      final stateRes = await authService.signInWithGoogle();
+      expect(stateRes.cancelled, isFalse);
+      expect(stateRes.failureKind, AuthFailureKind.configurationError);
+      expect(stateRes.error, contains('did not return an ID token'));
+
+      // Firebase config error
+      expect(
+        AuthService.mapFirebaseAuthException(
+          FirebaseAuthException(code: 'operation-not-allowed'),
+        ).failureKind,
+        AuthFailureKind.configurationError,
+      );
+
+      // Token redaction prevents leaking JWTs or token values
+      final sanitized = AuthService.sanitizeDiagnostic(
+        'Failed id_token=secret123 eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig',
+      );
+      expect(sanitized, isNot(contains('secret123')));
+      expect(sanitized, isNot(contains('eyJhbGci')));
+      expect(sanitized, contains('[REDACTED]'));
     });
   });
 

@@ -1,6 +1,7 @@
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import '../../core/utils/id_generator.dart';
 import '../../domain/models/app_user.dart';
@@ -12,7 +13,9 @@ enum AuthFailureKind {
   none,
   cancelled,
   firebaseNotConfigured,
+  configurationError,
   networkError,
+  platformError,
   sessionExpired,
   accountConflict,
   other,
@@ -67,6 +70,7 @@ class AuthResult {
     this.error,
     this.firebaseNotConfigured = false,
     this.failureKind = AuthFailureKind.none,
+    this.diagnosticCode,
     this.conflict,
   });
 
@@ -75,6 +79,7 @@ class AuthResult {
   final String? error;
   final bool firebaseNotConfigured;
   final AuthFailureKind failureKind;
+  final String? diagnosticCode;
   final GuestLinkConflict? conflict;
 
   bool get isSuccess =>
@@ -322,45 +327,259 @@ class AuthService {
 
       return await _persistOrLinkUser(profile: profile, linkFromGuest: linkFromGuest);
     } on GoogleSignInException catch (e) {
-      if (e.code == GoogleSignInExceptionCode.canceled) {
-        return const AuthResult(
-          cancelled: true,
-          failureKind: AuthFailureKind.cancelled,
-        );
-      }
-      final desc = e.description ?? e.code.name;
-      final isNet = desc.toLowerCase().contains('network');
-      return AuthResult(
-        failureKind: isNet ? AuthFailureKind.networkError : AuthFailureKind.other,
-        error: isNet
-            ? 'Network unavailable. Check your connection or continue offline as Guest.'
-            : 'Google Sign-In failed: $desc',
-      );
+      return mapGoogleSignInException(e);
     } on FirebaseAuthException catch (e) {
-      final code = e.code.toLowerCase();
-      if (code.contains('network')) {
-        return const AuthResult(
+      return mapFirebaseAuthException(e);
+    } on PlatformException catch (e) {
+      final safeMsg = sanitizeDiagnostic(e.message);
+      debugPrint(
+        '[BizManager][Auth] PlatformException code=${e.code} message=$safeMsg',
+      );
+      final combined = '${e.code} ${safeMsg ?? ''}'.toLowerCase();
+      if (_looksLikeNetworkError(combined)) {
+        return AuthResult(
           failureKind: AuthFailureKind.networkError,
+          diagnosticCode: 'platform/${e.code}',
           error:
-              'Network error during sign-in. Your local data is safe; try again when online.',
+              'Network unavailable during Google Sign-In. Check your connection or continue offline as Guest.',
         );
       }
-      if (code.contains('token-expired') || code.contains('user-token-expired')) {
-        return const AuthResult(
-          failureKind: AuthFailureKind.sessionExpired,
-          error: 'Your session has expired. Please sign in with Google again.',
+      if (_looksLikeConfigError(combined)) {
+        return AuthResult(
+          failureKind: AuthFailureKind.configurationError,
+          diagnosticCode: 'platform/${e.code}',
+          error:
+              'Google Sign-In configuration error (${e.code}): '
+              '${safeMsg ?? 'Verify SHA-1/SHA-256 fingerprints and OAuth settings in Firebase Console.'}',
         );
       }
       return AuthResult(
-        failureKind: AuthFailureKind.other,
-        error: 'Authentication error: ${e.message ?? e.code}',
+        failureKind: AuthFailureKind.platformError,
+        diagnosticCode: 'platform/${e.code}',
+        error:
+            'Google Sign-In platform error (${e.code})${safeMsg != null ? ': $safeMsg' : '.'}',
+      );
+    } on StateError catch (e) {
+      final safeMsg = sanitizeDiagnostic(e.message);
+      debugPrint('[BizManager][Auth] StateError during sign-in: $safeMsg');
+      return AuthResult(
+        failureKind: AuthFailureKind.configurationError,
+        diagnosticCode: 'state_error',
+        error: safeMsg ??
+            'Google Sign-In could not complete. Verify Firebase OAuth configuration and SHA-1/SHA-256 fingerprints.',
       );
     } catch (e) {
+      debugPrint('[BizManager][Auth] Unexpected sign-in error: ${e.runtimeType}');
       return AuthResult(
         failureKind: AuthFailureKind.other,
+        diagnosticCode: e.runtimeType.toString(),
         error: 'Sign-in failed (${e.runtimeType}).',
       );
     }
+  }
+
+  static final RegExp _jwtLikePattern =
+      RegExp(r'eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9._-]+');
+  static final RegExp _secretAssignPattern = RegExp(
+    r'(id_?token|access_?token|refresh_?token|bearer|secret|password)\s*[:=]\s*\S+',
+    caseSensitive: false,
+  );
+
+  /// Redacts token-like substrings and bounds length so diagnostic logs and
+  /// user-visible errors never expose credentials.
+  @visibleForTesting
+  static String? sanitizeDiagnostic(String? raw) {
+    if (raw == null) return null;
+    var cleaned = raw.trim();
+    if (cleaned.isEmpty) return null;
+    cleaned = cleaned.replaceAll(_jwtLikePattern, '[REDACTED]');
+    cleaned = cleaned.replaceAll(_secretAssignPattern, r'$1=[REDACTED]');
+    cleaned = cleaned.replaceAll(RegExp(r'\s+'), ' ');
+    if (cleaned.length > 240) {
+      cleaned = '${cleaned.substring(0, 240)}…';
+    }
+    return cleaned;
+  }
+
+  static bool _looksLikeNetworkError(String lower) =>
+      lower.contains('network') ||
+      lower.contains('offline') ||
+      lower.contains('timeout') ||
+      lower.contains('timed out') ||
+      lower.contains('unreachable') ||
+      lower.contains('connection');
+
+  static bool _looksLikeConfigError(String lower) =>
+      lower.contains('reauth') ||
+      lower.contains('[16]') ||
+      lower.contains('28444') ||
+      lower.contains('developer') ||
+      lower.contains('api exception: 10') ||
+      lower.contains('status code 10') ||
+      lower.contains('sha') ||
+      lower.contains('fingerprint') ||
+      lower.contains('oauth') ||
+      lower.contains('serverclientid') ||
+      lower.contains('client_id') ||
+      lower.contains('misconfigur') ||
+      lower.contains('not set up') ||
+      lower.contains('package name') ||
+      lower.contains('signature') ||
+      lower.contains('unauthorized');
+
+  /// Maps [GoogleSignInException] accurately without misclassifying Android
+  /// Credential Manager configuration/reauth errors (`[16]`, `[28444]`, SHA-1
+  /// mismatch) as genuine user cancellations.
+  @visibleForTesting
+  static AuthResult mapGoogleSignInException(GoogleSignInException e) {
+    final safeDesc = sanitizeDiagnostic(e.description);
+    final detailsType = e.details?.runtimeType.toString();
+    debugPrint(
+      '[BizManager][Auth] GoogleSignInException code=${e.code.name} '
+      'desc=${safeDesc ?? "<none>"} detailsType=${detailsType ?? "<none>"}',
+    );
+    final lower = (safeDesc ?? '').toLowerCase();
+
+    if (e.code == GoogleSignInExceptionCode.canceled) {
+      if (_looksLikeConfigError(lower)) {
+        return AuthResult(
+          failureKind: AuthFailureKind.configurationError,
+          diagnosticCode: 'google_sign_in/canceled_config',
+          error:
+              'Google Sign-In was rejected by Google Play Services '
+              '(${safeDesc ?? 'configuration error'}). '
+              'This usually means the APK SHA-1/SHA-256 fingerprint does not '
+              'match Firebase Console (GitHub Actions generates a new debug '
+              'keystore on every build unless a persistent keystore is configured).',
+        );
+      }
+      if (_looksLikeNetworkError(lower)) {
+        return AuthResult(
+          failureKind: AuthFailureKind.networkError,
+          diagnosticCode: 'google_sign_in/canceled_network',
+          error:
+              'Google Sign-In could not reach Google servers. Check your '
+              'internet connection or continue offline as Guest.',
+        );
+      }
+      return const AuthResult(
+        cancelled: true,
+        failureKind: AuthFailureKind.cancelled,
+        diagnosticCode: 'google_sign_in/canceled',
+      );
+    }
+
+    if (e.code == GoogleSignInExceptionCode.clientConfigurationError ||
+        e.code == GoogleSignInExceptionCode.providerConfigurationError) {
+      return AuthResult(
+        failureKind: AuthFailureKind.configurationError,
+        diagnosticCode: 'google_sign_in/${e.code.name}',
+        error:
+            'Google Sign-In configuration error (${e.code.name})'
+            '${safeDesc != null ? ': $safeDesc' : '.'} '
+            'Verify package name, SHA-1/SHA-256 fingerprints of this APK, '
+            'and Web Client ID in Firebase Console.',
+      );
+    }
+
+    if (e.code == GoogleSignInExceptionCode.uiUnavailable) {
+      return AuthResult(
+        failureKind: AuthFailureKind.platformError,
+        diagnosticCode: 'google_sign_in/${e.code.name}',
+        error:
+            'Google Sign-In screen is unavailable right now. Please try again.',
+      );
+    }
+
+    if (e.code == GoogleSignInExceptionCode.interrupted) {
+      return AuthResult(
+        failureKind: AuthFailureKind.platformError,
+        diagnosticCode: 'google_sign_in/${e.code.name}',
+        error:
+            'Google Sign-In was interrupted'
+            '${safeDesc != null ? ': $safeDesc' : '.'} Please try again.',
+      );
+    }
+
+    if (e.code == GoogleSignInExceptionCode.userMismatch) {
+      return AuthResult(
+        failureKind: AuthFailureKind.other,
+        diagnosticCode: 'google_sign_in/${e.code.name}',
+        error:
+            'The selected Google account does not match the active session. '
+            'Sign out and try again.',
+      );
+    }
+
+    if (_looksLikeNetworkError(lower)) {
+      return AuthResult(
+        failureKind: AuthFailureKind.networkError,
+        diagnosticCode: 'google_sign_in/${e.code.name}',
+        error:
+            'Network unavailable. Check your connection or continue offline as Guest.',
+      );
+    }
+
+    if (_looksLikeConfigError(lower)) {
+      return AuthResult(
+        failureKind: AuthFailureKind.configurationError,
+        diagnosticCode: 'google_sign_in/${e.code.name}',
+        error:
+            'Google Sign-In configuration error: ${safeDesc ?? e.code.name}. '
+            'Verify this APK\'s SHA-1/SHA-256 fingerprints in Firebase Console.',
+      );
+    }
+
+    return AuthResult(
+      failureKind: AuthFailureKind.other,
+      diagnosticCode: 'google_sign_in/${e.code.name}',
+      error: 'Google Sign-In failed: ${safeDesc ?? e.code.name}',
+    );
+  }
+
+  /// Maps [FirebaseAuthException] to actionable, token-safe results.
+  @visibleForTesting
+  static AuthResult mapFirebaseAuthException(FirebaseAuthException e) {
+    final safeMsg = sanitizeDiagnostic(e.message);
+    debugPrint(
+      '[BizManager][Auth] FirebaseAuthException code=${e.code} '
+      'msg=${safeMsg ?? "<none>"}',
+    );
+    final code = e.code.toLowerCase();
+    if (_looksLikeNetworkError(code) ||
+        _looksLikeNetworkError((safeMsg ?? '').toLowerCase())) {
+      return AuthResult(
+        failureKind: AuthFailureKind.networkError,
+        diagnosticCode: 'firebase_auth/${e.code}',
+        error:
+            'Network error during sign-in. Your local data is safe; try again when online.',
+      );
+    }
+    if (code.contains('token-expired') || code.contains('user-token-expired')) {
+      return AuthResult(
+        failureKind: AuthFailureKind.sessionExpired,
+        diagnosticCode: 'firebase_auth/${e.code}',
+        error: 'Your session has expired. Please sign in with Google again.',
+      );
+    }
+    if (code == 'operation-not-allowed' ||
+        code == 'invalid-api-key' ||
+        code == 'app-not-authorized' ||
+        code == 'invalid-credential') {
+      return AuthResult(
+        failureKind: AuthFailureKind.configurationError,
+        diagnosticCode: 'firebase_auth/${e.code}',
+        error:
+            'Firebase authentication error (${e.code})'
+            '${safeMsg != null ? ': $safeMsg' : '.'} '
+            'Verify Google provider, API key, and SHA-1/SHA-256 fingerprints in Firebase Console.',
+      );
+    }
+    return AuthResult(
+      failureKind: AuthFailureKind.other,
+      diagnosticCode: 'firebase_auth/${e.code}',
+      error: 'Authentication error (${e.code}): ${safeMsg ?? e.code}',
+    );
   }
 
   Future<AuthResult> _persistOrLinkUser({
