@@ -312,16 +312,163 @@ jobs:
           print("Decoded persistent keystore to temporary runner storage.")
           PYEOF
 
-          # Verify the keystore opens and the configured alias exists without printing secrets.
-          if ! keytool -list -keystore "${KEYSTORE_PATH}" -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "${ANDROID_KEY_ALIAS}" >/dev/null 2>&1; then
-            rm -f "${KEYSTORE_PATH}"
-            echo "ERROR: Could not unlock keystore or find configured ANDROID_KEY_ALIAS. Verify ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, and ANDROID_KEY_ALIAS."
+          # 4-stage safe keytool validation (never print passwords, alias, or raw keytool output).
+          TMP_CSR="${RUNNER_TEMP}/bizmanager-keycheck.csr"
+          secure_delete() {
+            local target="$1"
+            if [ -e "${target}" ]; then
+              if command -v shred >/dev/null 2>&1; then
+                shred -u -f "${target}" 2>/dev/null || rm -f "${target}"
+              else
+                rm -f "${target}"
+              fi
+            fi
+          }
+          cleanup_on_exit() {
+            secure_delete "${TMP_CSR}"
+          }
+          trap cleanup_on_exit EXIT
+
+          # Safe format & whitespace booleans (zero secret characters printed).
+          KEYSTORE_IN="${KEYSTORE_PATH}" python3 - <<'PYEOF'
+          import os
+          path = os.environ["KEYSTORE_IN"]
+          with open(path, "rb") as f:
+              head = f.read(4)
+          size = os.path.getsize(path)
+          sp = os.environ.get("ANDROID_KEYSTORE_PASSWORD", "")
+          kp = os.environ.get("ANDROID_KEY_PASSWORD", "")
+          al = os.environ.get("ANDROID_KEY_ALIAS", "")
+
+          if head.startswith(b"\xfe\xed\xfe\xed"):
+              magic = "JKS"
+          elif head.startswith(b"\xce\xce\xce\xce"):
+              magic = "JCEKS"
+          elif head.startswith(b"\x30"):
+              magic = "PKCS12_OR_DER"
+          else:
+              magic = "UNKNOWN"
+
+          print("Keystore pre-check diagnostics:")
+          print(f"  KEYSTORE_FILE_BYTES: {size}")
+          print(f"  KEYSTORE_HEADER_FORMAT: {magic}")
+          print(f"  STORE_PASSWORD_HAS_EDGE_WHITESPACE: {str(sp != sp.strip()).lower()}")
+          print(f"  KEY_PASSWORD_HAS_EDGE_WHITESPACE: {str(kp != kp.strip()).lower()}")
+          print(f"  ALIAS_HAS_EDGE_WHITESPACE: {str(al != al.strip()).lower()}")
+          print(f"  KEY_AND_STORE_PASSWORD_EQUAL: {str(sp == kp).lower()}")
+          PYEOF
+
+          # Stage 1: Validate keystore file readability/format and store password (no alias).
+          LIST_RC=0
+          LIST_OUT="$(keytool -list -keystore "${KEYSTORE_PATH}" -storepass:env ANDROID_KEYSTORE_PASSWORD 2>&1)" || LIST_RC=$?
+
+          if [ "${LIST_RC}" -ne 0 ]; then
+            DIAG_OUT="${LIST_OUT}" python3 - <<'PYEOF'
+          import os
+          lower = os.environ.get("DIAG_OUT", "").lower()
+          is_bad_file = any(k in lower for k in (
+              "invalid keystore format",
+              "unrecognized keystore format",
+              "derinputstream",
+              "not found",
+              "no such file",
+              "permission denied",
+              "truncated",
+              "short read",
+              "unexpected eof",
+              "ioexception",
+          ))
+          is_bad_pass = any(k in lower for k in (
+              "keystore password was incorrect",
+              "password was incorrect",
+              "integrity check failed",
+              "mac verification",
+              "tag mismatch",
+              "wrong password",
+              "bad padding",
+              "unrecoverablekeyexception",
+          ))
+          print("Keystore validation diagnostics:")
+          if is_bad_file and not is_bad_pass:
+              print("  KEYSTORE_FILE_VALID: false")
+              print("  STORE_PASSWORD_VALID: unknown")
+              print("  ALIAS_FOUND: skipped")
+              print("  KEY_PASSWORD_VALID: skipped")
+              print("ERROR: Decoded keystore file is unreadable or not a valid keystore format.")
+          elif is_bad_pass:
+              print("  KEYSTORE_FILE_VALID: true")
+              print("  STORE_PASSWORD_VALID: false")
+              print("  ALIAS_FOUND: skipped")
+              print("  KEY_PASSWORD_VALID: skipped")
+              print("ERROR: Keystore file appears valid, but ANDROID_KEYSTORE_PASSWORD is incorrect.")
+          else:
+              print("  KEYSTORE_FILE_VALID: false")
+              print("  STORE_PASSWORD_VALID: unknown")
+              print("  ALIAS_FOUND: skipped")
+              print("  KEY_PASSWORD_VALID: skipped")
+              print("ERROR: keytool could not open the keystore (file format or store password failure).")
+          PYEOF
+            secure_delete "${KEYSTORE_PATH}"
             exit 1
           fi
 
+          # Extract only safe standard keystore type token if present.
+          DETECTED_TYPE="$(printf '%s\n' "${LIST_OUT}" | sed -n 's/^Keystore type: *\([A-Za-z0-9]*\).*/\1/p' | head -n 1 || true)"
+          case "${DETECTED_TYPE}" in
+            PKCS12|JKS|JCEKS|BKS) ;;
+            *) DETECTED_TYPE="UNKNOWN" ;;
+          esac
+
+          # Stage 2: Validate configured alias exists.
+          ALIAS_RC=0
+          ALIAS_OUT="$(keytool -list -keystore "${KEYSTORE_PATH}" -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "${ANDROID_KEY_ALIAS}" 2>&1)" || ALIAS_RC=$?
+          if [ "${ALIAS_RC}" -ne 0 ]; then
+            echo "Keystore validation diagnostics:"
+            echo "  KEYSTORE_TYPE: ${DETECTED_TYPE}"
+            echo "  KEYSTORE_FILE_VALID: true"
+            echo "  STORE_PASSWORD_VALID: true"
+            echo "  ALIAS_FOUND: false"
+            echo "  KEY_PASSWORD_VALID: skipped"
+            echo "ERROR: Keystore opened successfully, but the configured ANDROID_KEY_ALIAS does not exist."
+            secure_delete "${KEYSTORE_PATH}"
+            exit 1
+          fi
+
+          # Stage 3: Validate private-key password via temporary CSR generation (Java 17 supported).
+          secure_delete "${TMP_CSR}"
+          KEY_RC=0
+          KEY_OUT="$(keytool -certreq -keystore "${KEYSTORE_PATH}" -alias "${ANDROID_KEY_ALIAS}" -storepass:env ANDROID_KEYSTORE_PASSWORD -keypass:env ANDROID_KEY_PASSWORD -file "${TMP_CSR}" 2>&1)" || KEY_RC=$?
+          CSR_OK="false"
+          if [ "${KEY_RC}" -eq 0 ] && [ -s "${TMP_CSR}" ]; then
+            CSR_OK="true"
+          fi
+          secure_delete "${TMP_CSR}"
+
+          if [ "${CSR_OK}" != "true" ]; then
+            echo "Keystore validation diagnostics:"
+            echo "  KEYSTORE_TYPE: ${DETECTED_TYPE}"
+            echo "  KEYSTORE_FILE_VALID: true"
+            echo "  STORE_PASSWORD_VALID: true"
+            echo "  ALIAS_FOUND: true"
+            echo "  KEY_PASSWORD_VALID: false"
+            echo "ERROR: Keystore and alias are valid, but ANDROID_KEY_PASSWORD could not unlock the private key."
+            secure_delete "${KEYSTORE_PATH}"
+            exit 1
+          fi
+
+          echo "Keystore validation diagnostics:"
+          echo "  KEYSTORE_TYPE: ${DETECTED_TYPE}"
+          echo "  KEYSTORE_FILE_VALID: true"
+          echo "  STORE_PASSWORD_VALID: true"
+          echo "  ALIAS_FOUND: true"
+          echo "  KEY_PASSWORD_VALID: true"
+
+          # Clear captured keytool output variables from shell memory.
+          unset LIST_OUT ALIAS_OUT KEY_OUT
+
           # Export only the temporary file path (never passwords or alias).
           echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_PATH}" >> "$GITHUB_ENV"
-          echo "Verified persistent Android release keystore and alias."
+          echo "Verified persistent Android release keystore, alias, and private-key password."
 
       - name: Build release APK
         id: build
