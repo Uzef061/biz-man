@@ -38,6 +38,8 @@ Future<void> main() async {
   final themeProvider = ThemeProvider();
   await themeProvider.load();
 
+  // Initializes Firebase via DefaultFirebaseOptions.currentPlatform when
+  // supported and restores the local Guest or Google session (offline-first).
   final authProvider = AuthProvider();
   await authProvider.initialize();
 

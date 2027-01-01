@@ -14,7 +14,11 @@ import 'package:biz_manager/data/services/secure_token_service.dart';
 import 'package:biz_manager/data/services/sync_api_client.dart';
 import 'package:biz_manager/domain/models/backup_snapshot.dart';
 import 'package:biz_manager/domain/models/productivity.dart';
-import 'package:firebase_auth/firebase_auth.dart';
+import 'package:biz_manager/firebase_options.dart';
+import 'package:biz_manager/ui/providers/auth_provider.dart';
+import 'package:firebase_auth/firebase_auth.dart' hide AuthProvider;
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:http/http.dart' as http;
@@ -288,6 +292,102 @@ void main() {
       );
       expect(allBiz.length, 2);
       expect(allBiz.map((r) => r['id']), containsAll([existingBiz.id, guestBiz.id]));
+    });
+
+    test('DefaultFirebaseOptions matches Android project config and guards unconfigured platforms', () {
+      final android = DefaultFirebaseOptions.android;
+      expect(android.projectId, 'biz-man-76211');
+      expect(android.messagingSenderId, '1031736126942');
+      expect(android.appId, '1:1031736126942:android:e573b884c2fb0678c1414f');
+      expect(android.storageBucket, 'biz-man-76211.firebasestorage.app');
+      expect(android.apiKey, isNotEmpty);
+      expect(
+        DefaultFirebaseOptions.androidWebClientId,
+        endsWith('.apps.googleusercontent.com'),
+      );
+
+      final prev = debugDefaultTargetPlatformOverride;
+      try {
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        expect(DefaultFirebaseOptions.currentPlatform.appId, android.appId);
+
+        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+        expect(
+          () => DefaultFirebaseOptions.currentPlatform,
+          throwsA(isA<UnsupportedError>()),
+        );
+
+        debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+        expect(
+          () => DefaultFirebaseOptions.currentPlatform,
+          throwsA(isA<UnsupportedError>()),
+        );
+      } finally {
+        debugDefaultTargetPlatformOverride = prev;
+      }
+    });
+
+    test('AuthProvider preserves offline guest session, flags expired Google session, and forwards Firebase ID token to backend', () async {
+      // Guest session works with Firebase disabled/unavailable.
+      authAdapter.configured = false;
+      final guestAuth = AuthProvider(authService: authService);
+      await guestAuth.initialize();
+      expect(guestAuth.initialized, isTrue);
+      expect(guestAuth.isFirebaseConfigured, isFalse);
+      expect(await guestAuth.continueAsGuest(), isTrue);
+      expect(guestAuth.isGuest, isTrue);
+      expect(guestAuth.sessionExpired, isFalse);
+
+      // Google user with expired remote session keeps local data visible.
+      authAdapter.configured = true;
+      authAdapter.nextProfile = const RemoteGoogleProfile(
+        uid: 'fb-backend-1',
+        displayName: 'Backend Owner',
+        email: 'owner@example.com',
+        idToken: 'firebase-id-token-initial',
+      );
+      final signedIn = await guestAuth.signInWithGoogle();
+      expect(signedIn.isSuccess, isTrue);
+      expect(await tokenService.readAuthToken(), 'firebase-id-token-initial');
+
+      authAdapter.activeSession = false;
+      final restored = AuthProvider(authService: authService);
+      await restored.initialize();
+      expect(restored.isAuthenticated, isTrue);
+      expect(restored.sessionExpired, isTrue);
+      expect(restored.user!.firebaseUid, 'fb-backend-1');
+
+      // Refreshed Firebase ID token is persisted securely and sent as Bearer token to backend.
+      authAdapter.refreshedToken = 'firebase-id-token-refreshed';
+      expect(
+        await restored.refreshAuthToken(forceRefresh: true),
+        'firebase-id-token-refreshed',
+      );
+      expect(await tokenService.readAuthToken(), 'firebase-id-token-refreshed');
+
+      await PreferencesService.instance.setSyncBaseUrl('https://api.example.com');
+      final biz = await bizRepo.createBusinessProfile(
+        ownerUserId: restored.user!.id,
+        name: 'Token Shop',
+        businessType: 'Retail Shop',
+      );
+      String? capturedAuthHeader;
+      final client = SyncApiClient(
+        client: MockClient((req) async {
+          capturedAuthHeader = req.headers['authorization'] ?? req.headers['Authorization'];
+          return http.Response(
+            jsonEncode({'synced_ids': [], 'errors': {}, 'changes': [], 'next_cursor': 'c1'}),
+            200,
+          );
+        }),
+      );
+      final syncRepo = SyncRepository(
+        apiClient: client,
+        tokenService: tokenService,
+        connectivityCheck: () async => true,
+      );
+      await syncRepo.syncNow(biz.id);
+      expect(capturedAuthHeader, 'Bearer firebase-id-token-refreshed');
     });
   });
 

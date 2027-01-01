@@ -120,6 +120,77 @@ jobs:
           set -euo pipefail
           flutter test --reporter expanded 2>&1 | tee test.log
 
+      - name: Decode and validate google-services.json
+        id: google_services
+        shell: bash
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          set -euo pipefail
+          TARGET="android/app/google-services.json"
+
+          if [ -z "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
+            echo "ERROR: Repository secret GOOGLE_SERVICES_JSON_BASE64 is missing or empty."
+            exit 1
+          fi
+
+          # Strip whitespace/newlines (e.g. from Windows Base64 output) and decode privately.
+          if ! printf '%s' "${GOOGLE_SERVICES_JSON_BASE64}" | tr -d '[:space:]' | base64 --decode > "${TARGET}"; then
+            rm -f "${TARGET}"
+            echo "ERROR: Failed to decode GOOGLE_SERVICES_JSON_BASE64."
+            exit 1
+          fi
+          chmod 600 "${TARGET}"
+
+          if [ ! -s "${TARGET}" ]; then
+            rm -f "${TARGET}"
+            echo "ERROR: Decoded ${TARGET} is empty."
+            exit 1
+          fi
+
+          # Validate JSON structure and required Android package name without printing file contents.
+          python3 - <<'PYEOF'
+          import json, sys
+
+          target = "android/app/google-services.json"
+          expected_pkg = "com.bizmanager.biz_manager"
+          try:
+              with open(target, "r", encoding="utf-8") as f:
+                  data = json.load(f)
+          except Exception:
+              print("ERROR: Decoded google-services.json is not valid JSON.")
+              sys.exit(1)
+
+          clients = data.get("client")
+          if not isinstance(clients, list) or not clients:
+              print("ERROR: google-services.json does not contain any client entries.")
+              sys.exit(1)
+
+          packages = [
+              c.get("client_info", {})
+              .get("android_client_info", {})
+              .get("package_name")
+              for c in clients
+              if isinstance(c, dict)
+          ]
+          if expected_pkg not in packages:
+              print(f"ERROR: Package name '{expected_pkg}' not found in google-services.json.")
+              sys.exit(1)
+
+          print(f"Verified google-services.json exists, is valid JSON, and matches package '{expected_pkg}'.")
+          PYEOF
+
+          # Verify Google Services Gradle plugin declaration and app application.
+          if ! grep -q 'id("com.google.gms.google-services")' android/settings.gradle.kts; then
+            echo "ERROR: com.google.gms.google-services is not declared in android/settings.gradle.kts."
+            exit 1
+          fi
+          if ! grep -q 'com.google.gms.google-services' android/app/build.gradle.kts; then
+            echo "ERROR: com.google.gms.google-services is not applied in android/app/build.gradle.kts."
+            exit 1
+          fi
+          echo "Verified Google Services Gradle plugin configuration."
+
       - name: Build release APK
         id: build
         shell: bash
@@ -133,6 +204,11 @@ jobs:
           if [ ! -s "${APK_PATH}" ]; then
             echo "ERROR: ${APK_PATH} is missing or empty."
             exit 1
+          fi
+          if find build/app/generated/res -name 'values.xml' -path '*GoogleServices*' -o -name 'values.xml' -path '*google-services*' 2>/dev/null | grep -q .; then
+            echo "Verified Google Services Gradle plugin generated Android resources."
+          else
+            echo "WARNING: Could not confirm generated Google Services resources path in build/app/generated/res."
           fi
           ls -lh "${APK_PATH}"
 
@@ -192,6 +268,11 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+      - name: Remove decoded google-services.json
+        if: always()
+        shell: bash
+        run: rm -f android/app/google-services.json
+
       - name: Write workflow summary
         if: always()
         shell: bash
@@ -205,6 +286,7 @@ jobs:
             echo "| Version & Gradle wrapper check | ${{ steps.versions.outcome || 'skipped' }} |"
             echo "| \`flutter analyze\` | ${{ steps.analyze.outcome || 'skipped' }} |"
             echo "| \`flutter test\` | ${{ steps.test.outcome || 'skipped' }} |"
+            echo "| \`google-services.json\` decode & check | ${{ steps.google_services.outcome || 'skipped' }} |"
             echo "| \`flutter build apk --release\` | ${{ steps.build.outcome || 'skipped' }} |"
             echo "| Signing fingerprints | ${{ steps.fingerprints.outcome || 'skipped' }} |"
             echo ""

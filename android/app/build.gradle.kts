@@ -4,6 +4,13 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+// Apply Google Services only when google-services.json is present so clean
+// offline/CI builds without the file do not fail hard while builds with it
+// process Firebase and Google Sign-In resources.
+if (file("google-services.json").exists()) {
+    apply(plugin = "com.google.gms.google-services")
+}
+
 android {
     namespace = "com.bizmanager.biz_manager"
     compileSdk = 37

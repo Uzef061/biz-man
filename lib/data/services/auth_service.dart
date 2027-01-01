@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import '../../core/utils/id_generator.dart';
 import '../../domain/models/app_user.dart';
+import '../../firebase_options.dart';
 import '../database/database_helper.dart';
 import 'secure_token_service.dart';
 
@@ -101,24 +102,46 @@ class _FirebaseGoogleAuthAdapter implements AuthPlatformAdapter {
   @override
   bool get isConfigured => _firebaseAvailable;
 
+  Future<void> _initializeGoogleSignIn() async {
+    if (kIsWeb || _googleInitialized) return;
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      await GoogleSignIn.instance.initialize(
+        serverClientId: DefaultFirebaseOptions.androidWebClientId,
+      );
+    } else {
+      await GoogleSignIn.instance.initialize();
+    }
+    _googleInitialized = true;
+  }
+
   @override
   Future<void> initialize() async {
     try {
       if (Firebase.apps.isEmpty) {
-        await Firebase.initializeApp();
+        await Firebase.initializeApp(
+          options: DefaultFirebaseOptions.currentPlatform,
+        );
       }
       _firebaseAvailable = Firebase.apps.isNotEmpty;
+    } on UnsupportedError catch (e) {
+      _firebaseAvailable = false;
+      debugPrint(
+        '[BizManager][Auth] Firebase not configured for platform (offline-first): ${e.message}',
+      );
     } catch (e) {
       _firebaseAvailable = false;
-      debugPrint('[BizManager][Auth] Firebase not configured (offline-first): ${e.runtimeType}');
+      debugPrint(
+        '[BizManager][Auth] Firebase not configured (offline-first): ${e.runtimeType}',
+      );
     }
 
     if (_firebaseAvailable && !kIsWeb && !_googleInitialized) {
       try {
-        await GoogleSignIn.instance.initialize();
-        _googleInitialized = true;
+        await _initializeGoogleSignIn();
       } catch (e) {
-        debugPrint('[BizManager][Auth] GoogleSignIn init skipped: ${e.runtimeType}');
+        debugPrint(
+          '[BizManager][Auth] GoogleSignIn init skipped: ${e.runtimeType}',
+        );
       }
     }
   }
@@ -131,15 +154,19 @@ class _FirebaseGoogleAuthAdapter implements AuthPlatformAdapter {
         GoogleAuthProvider(),
       );
     } else {
-      if (!_googleInitialized) {
-        await GoogleSignIn.instance.initialize();
-        _googleInitialized = true;
-      }
+      await _initializeGoogleSignIn();
       final GoogleSignInAccount googleUser =
           await GoogleSignIn.instance.authenticate();
       final GoogleSignInAuthentication googleAuth = googleUser.authentication;
+      final idToken = googleAuth.idToken;
+      if (idToken == null || idToken.isEmpty) {
+        throw StateError(
+          'Google Sign-In did not return an ID token. Verify SHA-1/SHA-256 '
+          'fingerprints and the Web Client ID in Firebase Console.',
+        );
+      }
       final authCred = GoogleAuthProvider.credential(
-        idToken: googleAuth.idToken,
+        idToken: idToken,
       );
       credential = await FirebaseAuth.instance.signInWithCredential(authCred);
     }
