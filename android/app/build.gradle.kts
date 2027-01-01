@@ -11,6 +11,42 @@ if (file("google-services.json").exists()) {
     apply(plugin = "com.google.gms.google-services")
 }
 
+// Resolve persistent release signing from environment variables (GitHub Actions)
+// or android/key.properties (optional local builds). Never fall back to debug keys.
+val keystoreProps = java.util.Properties()
+val keystorePropsFile = rootProject.file("key.properties")
+if (keystorePropsFile.exists()) {
+    keystorePropsFile.inputStream().use { keystoreProps.load(it) }
+}
+
+fun resolveSigningValue(envKey: String, propKey: String): String? =
+    System.getenv(envKey)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: keystoreProps.getProperty(propKey)?.trim()?.takeIf { it.isNotEmpty() }
+
+val releaseStoreFilePath = resolveSigningValue("ANDROID_KEYSTORE_PATH", "storeFile")
+val releaseStorePassword = resolveSigningValue("ANDROID_KEYSTORE_PASSWORD", "storePassword")
+val releaseKeyAlias = resolveSigningValue("ANDROID_KEY_ALIAS", "keyAlias")
+val releaseKeyPassword = resolveSigningValue("ANDROID_KEY_PASSWORD", "keyPassword")
+
+val releaseKeystoreFile = releaseStoreFilePath?.let { path ->
+    val candidate = file(path)
+    if (candidate.isAbsolute) candidate else rootProject.file(path)
+}
+val hasReleaseSigning =
+    releaseKeystoreFile != null &&
+        releaseKeystoreFile.exists() &&
+        releaseStorePassword != null &&
+        releaseKeyAlias != null &&
+        releaseKeyPassword != null
+val isReleaseBuildRequested = gradle.startParameter.taskNames.any { taskName ->
+    val lower = taskName.lowercase()
+    lower.contains("release") &&
+        (lower.contains("assemble") ||
+            lower.contains("bundle") ||
+            lower.contains("package") ||
+            lower.contains("install"))
+}
+
 android {
     namespace = "com.bizmanager.biz_manager"
     compileSdk = 37
@@ -32,11 +68,29 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = releaseKeystoreFile
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Configure a release keystore in key.properties before Play Store publishing.
-            // Uses debug keys temporarily so `flutter build apk --release` works for device testing.
-            signingConfig = signingConfigs.getByName("debug")
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            } else if (isReleaseBuildRequested) {
+                throw org.gradle.api.GradleException(
+                    "Persistent release signing is NOT configured. Supply GitHub Actions " +
+                        "secrets ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, " +
+                        "ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD (or android/key.properties " +
+                        "locally). Refusing to fall back to an ephemeral debug keystore."
+                )
+            }
         }
     }
 }

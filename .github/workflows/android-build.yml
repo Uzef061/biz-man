@@ -250,12 +250,88 @@ jobs:
           fi
           echo "Verified Google Services Gradle plugin configuration."
 
+      - name: Decode and validate persistent Android signing keystore
+        id: keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          MISSING=()
+          [ -z "${ANDROID_KEYSTORE_BASE64:-}" ] && MISSING+=("ANDROID_KEYSTORE_BASE64")
+          [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] && MISSING+=("ANDROID_KEYSTORE_PASSWORD")
+          [ -z "${ANDROID_KEY_ALIAS:-}" ] && MISSING+=("ANDROID_KEY_ALIAS")
+          [ -z "${ANDROID_KEY_PASSWORD:-}" ] && MISSING+=("ANDROID_KEY_PASSWORD")
+
+          if [ ${#MISSING[@]} -gt 0 ]; then
+            echo "ERROR: Persistent Android signing is not configured."
+            echo "Missing GitHub Actions secrets: ${MISSING[*]}"
+            echo "Refusing to fall back to an ephemeral debug keystore."
+            exit 1
+          fi
+
+          KEYSTORE_PATH="${RUNNER_TEMP}/bizmanager-release.jks"
+          KEYSTORE_OUT="${KEYSTORE_PATH}" python3 - <<'PYEOF'
+          import base64
+          import binascii
+          import os
+          import re
+          import sys
+
+          raw = os.environ.get("ANDROID_KEYSTORE_BASE64", "")
+          out_path = os.environ["KEYSTORE_OUT"]
+          cleaned = re.sub(r"[ \t\r\n]+", "", raw)
+
+          is_empty = len(cleaned) == 0
+          has_non_b64 = bool(re.search(r"[^A-Za-z0-9+/=]", cleaned))
+          len_mod4_ok = (len(cleaned) % 4) == 0
+          pad_ok = not is_empty and bool(re.fullmatch(r"[^=]*={0,2}", cleaned))
+
+          print("Keystore Base64 diagnostics:")
+          print(f"  empty: {str(is_empty).lower()}")
+          print(f"  outside_standard_base64_alphabet: {str(has_non_b64).lower()}")
+          print(f"  length_divisible_by_4: {str(len_mod4_ok).lower()}")
+          print(f"  valid_padding: {str(pad_ok).lower()}")
+
+          if is_empty or has_non_b64 or not len_mod4_ok or not pad_ok:
+              print("ERROR: ANDROID_KEYSTORE_BASE64 is not valid standard Base64.")
+              sys.exit(1)
+
+          try:
+              data = base64.b64decode(cleaned, validate=True)
+          except (binascii.Error, ValueError):
+              print("ERROR: ANDROID_KEYSTORE_BASE64 failed strict Base64 decoding.")
+              sys.exit(1)
+
+          with open(out_path, "wb") as f:
+              f.write(data)
+          os.chmod(out_path, 0o600)
+          print("Decoded persistent keystore to temporary runner storage.")
+          PYEOF
+
+          # Verify the keystore opens and the configured alias exists without printing secrets.
+          if ! keytool -list -keystore "${KEYSTORE_PATH}" -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "${ANDROID_KEY_ALIAS}" >/dev/null 2>&1; then
+            rm -f "${KEYSTORE_PATH}"
+            echo "ERROR: Could not unlock keystore or find configured ANDROID_KEY_ALIAS. Verify ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, and ANDROID_KEY_ALIAS."
+            exit 1
+          fi
+
+          # Export only the temporary file path (never passwords or alias).
+          echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_PATH}" >> "$GITHUB_ENV"
+          echo "Verified persistent Android release keystore and alias."
+
       - name: Build release APK
         id: build
         shell: bash
         env:
           # Override 8G local heap in android/gradle.properties for Ubuntu CI runners.
           GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -Dorg.gradle.daemon=false"
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           flutter build apk --release 2>&1 | tee build-apk.log
@@ -271,6 +347,51 @@ jobs:
           fi
           ls -lh "${APK_PATH}"
 
+      - name: Print actual APK signing certificate fingerprints
+        id: fingerprints
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_PATH="build/app/outputs/flutter-apk/app-release.apk"
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          APKSIGNER="$(find "${SDK_DIR}/build-tools" -maxdepth 2 -name apksigner -type f 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "${APKSIGNER}" ] || [ ! -x "${APKSIGNER}" ]; then
+            echo "ERROR: apksigner not found in Android SDK build-tools."
+            exit 1
+          fi
+
+          # Verify the actual built APK signature and print ONLY public SHA-1 and SHA-256 digests.
+          if ! CERT_OUTPUT="$("${APKSIGNER}" verify --print-certs "${APK_PATH}" 2>/dev/null)"; then
+            echo "ERROR: APK signature verification failed."
+            exit 1
+          fi
+
+          FILTERED="$(CERT_OUT="${CERT_OUTPUT}" python3 - <<'PYEOF'
+          import os, re, sys
+
+          text = os.environ.get("CERT_OUT", "")
+          sha1_m = re.search(r"SHA-1 digest:\s*([0-9a-fA-F]+)", text)
+          sha256_m = re.search(r"SHA-256 digest:\s*([0-9a-fA-F]+)", text)
+          if not sha1_m or not sha256_m:
+              print("ERROR: Could not extract SHA-1 and SHA-256 digests from apksigner output.", file=sys.stderr)
+              sys.exit(1)
+
+          def fmt(hex_str: str) -> str:
+              h = hex_str.upper()
+              return ":".join(h[i:i+2] for i in range(0, len(h), 2))
+
+          print("Signing Config: release (persistent keystore)")
+          print(f"SHA-1:   {fmt(sha1_m.group(1))}")
+          print(f"SHA-256: {fmt(sha256_m.group(1))}")
+          PYEOF
+          )"
+
+          echo "=== Actual APK Signing Certificate Fingerprints (for Firebase) ==="
+          printf '%s\n' "${FILTERED}"
+          echo "=================================================================="
+          printf '%s\n' "${FILTERED}" > "${RUNNER_TEMP}/android-fingerprints.txt"
+
       - name: Upload release APK artifact
         if: success()
         uses: actions/upload-artifact@v4
@@ -279,41 +400,6 @@ jobs:
           path: build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
           retention-days: 30
-
-      - name: Print Android signing certificate fingerprints
-        id: fingerprints
-        if: success()
-        shell: bash
-        env:
-          # Override 8G local heap in android/gradle.properties for Ubuntu CI runners.
-          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx2g -Dorg.gradle.daemon=false"
-        run: |
-          set -euo pipefail
-          # Capture signingReport privately and output ONLY Variant, Config, SHA1, and SHA-256 lines.
-          # Never print keystore paths, aliases, passwords, private keys, or raw Gradle output.
-          if ! REPORT="$(cd android && ./gradlew :app:signingReport --no-daemon --console=plain 2>/dev/null)"; then
-            echo "ERROR: Gradle :app:signingReport failed."
-            exit 1
-          fi
-
-          FILTERED="$(printf '%s\n' "${REPORT}" | awk '
-            /^Variant: / {
-              keep = ($0 ~ /^Variant: (debug|release)$/)
-              if (keep && printed) print ""
-              if (keep) printed = 1
-            }
-            keep && /^(Variant|Config|SHA1|SHA-256): / { print }
-          ')"
-
-          if [ -z "${FILTERED}" ] || ! printf '%s\n' "${FILTERED}" | grep -q '^SHA1: ' || ! printf '%s\n' "${FILTERED}" | grep -q '^SHA-256: '; then
-            echo "ERROR: Could not extract SHA-1 and SHA-256 fingerprints from :app:signingReport."
-            exit 1
-          fi
-
-          echo "=== Android Signing Certificate Fingerprints (SHA-1 / SHA-256) ==="
-          printf '%s\n' "${FILTERED}"
-          echo "=================================================================="
-          printf '%s\n' "${FILTERED}" > "${RUNNER_TEMP}/android-fingerprints.txt"
 
       - name: Upload diagnostic logs on failure
         if: failure()
@@ -327,10 +413,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-      - name: Remove decoded google-services.json
+      - name: Remove temporary secrets and decoded files
         if: always()
         shell: bash
-        run: rm -f android/app/google-services.json
+        run: rm -f android/app/google-services.json android/key.properties "${RUNNER_TEMP}/bizmanager-release.jks"
 
       - name: Write workflow summary
         if: always()
@@ -346,8 +432,9 @@ jobs:
             echo "| \`flutter analyze\` | ${{ steps.analyze.outcome || 'skipped' }} |"
             echo "| \`flutter test\` | ${{ steps.test.outcome || 'skipped' }} |"
             echo "| \`google-services.json\` decode & check | ${{ steps.google_services.outcome || 'skipped' }} |"
+            echo "| Persistent release keystore | ${{ steps.keystore.outcome || 'skipped' }} |"
             echo "| \`flutter build apk --release\` | ${{ steps.build.outcome || 'skipped' }} |"
-            echo "| Signing fingerprints | ${{ steps.fingerprints.outcome || 'skipped' }} |"
+            echo "| APK signing fingerprints | ${{ steps.fingerprints.outcome || 'skipped' }} |"
             echo ""
             if [ -s build/app/outputs/flutter-apk/app-release.apk ]; then
               APK_SIZE=$(du -h build/app/outputs/flutter-apk/app-release.apk | cut -f1)
