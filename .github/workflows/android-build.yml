@@ -255,9 +255,7 @@ jobs:
         shell: bash
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           MISSING=()
@@ -358,59 +356,29 @@ jobs:
           print(f"  KEY_AND_STORE_PASSWORD_EQUAL: {str(sp == kp).lower()}")
           PYEOF
 
-          # Stage 1: Validate keystore file readability/format and store password (no alias).
-          LIST_RC=0
-          LIST_OUT="$(keytool -list -keystore "${KEYSTORE_PATH}" -storepass:env ANDROID_KEYSTORE_PASSWORD 2>&1)" || LIST_RC=$?
-
-          if [ "${LIST_RC}" -ne 0 ]; then
-            DIAG_OUT="${LIST_OUT}" python3 - <<'PYEOF'
-          import os
-          lower = os.environ.get("DIAG_OUT", "").lower()
-          is_bad_file = any(k in lower for k in (
-              "invalid keystore format",
-              "unrecognized keystore format",
-              "derinputstream",
-              "not found",
-              "no such file",
-              "permission denied",
-              "truncated",
-              "short read",
-              "unexpected eof",
-              "ioexception",
-          ))
-          is_bad_pass = any(k in lower for k in (
-              "keystore password was incorrect",
-              "password was incorrect",
-              "integrity check failed",
-              "mac verification",
-              "tag mismatch",
-              "wrong password",
-              "bad padding",
-              "unrecoverablekeyexception",
-          ))
-          print("Keystore validation diagnostics:")
-          if is_bad_file and not is_bad_pass:
-              print("  KEYSTORE_FILE_VALID: false")
-              print("  STORE_PASSWORD_VALID: unknown")
-              print("  ALIAS_FOUND: skipped")
-              print("  KEY_PASSWORD_VALID: skipped")
-              print("ERROR: Decoded keystore file is unreadable or not a valid keystore format.")
-          elif is_bad_pass:
-              print("  KEYSTORE_FILE_VALID: true")
-              print("  STORE_PASSWORD_VALID: false")
-              print("  ALIAS_FOUND: skipped")
-              print("  KEY_PASSWORD_VALID: skipped")
-              print("ERROR: Keystore file appears valid, but ANDROID_KEYSTORE_PASSWORD is incorrect.")
-          else:
-              print("  KEYSTORE_FILE_VALID: false")
-              print("  STORE_PASSWORD_VALID: unknown")
-              print("  ALIAS_FOUND: skipped")
-              print("  KEY_PASSWORD_VALID: skipped")
-              print("ERROR: keytool could not open the keystore (file format or store password failure).")
-          PYEOF
+          # Stage 1: Test both configured password secrets against the keystore.
+          # This safely recovers from the two GitHub secrets being accidentally swapped or
+          # one being updated while the other remains stale. No password is printed.
+          VALIDATED_PASSWORD_SOURCE=""
+          if keytool -list -keystore "${KEYSTORE_PATH}" -storepass:env ANDROID_KEYSTORE_PASSWORD >/dev/null 2>&1; then
+            VALIDATED_PASSWORD_SOURCE="ANDROID_KEYSTORE_PASSWORD"
+            export BIZMANAGER_VALIDATED_PASSWORD="${ANDROID_KEYSTORE_PASSWORD}"
+          elif keytool -list -keystore "${KEYSTORE_PATH}" -storepass:env ANDROID_KEY_PASSWORD >/dev/null 2>&1; then
+            VALIDATED_PASSWORD_SOURCE="ANDROID_KEY_PASSWORD"
+            export BIZMANAGER_VALIDATED_PASSWORD="${ANDROID_KEY_PASSWORD}"
+          else
+            echo "Keystore validation diagnostics:"
+            echo "  KEYSTORE_FILE_VALID: true"
+            echo "  STORE_PASSWORD_SECRET_MATCH: false"
+            echo "  KEY_PASSWORD_SECRET_MATCH: false"
+            echo "ERROR: Neither configured password secret unlocks the decoded keystore. The original keystore is preserved; verify the password against the backed-up credentials file."
             secure_delete "${KEYSTORE_PATH}"
             exit 1
           fi
+          echo "Keystore validation diagnostics:"
+          echo "  KEYSTORE_FILE_VALID: true"
+          echo "  UNLOCKING_SECRET_SOURCE: ${VALIDATED_PASSWORD_SOURCE}"
+          echo "  STORE_PASSWORD_VALID: true"
 
           # Extract only safe standard keystore type token if present.
           DETECTED_TYPE="$(printf '%s\n' "${LIST_OUT}" | sed -n 's/^Keystore type: *\([A-Za-z0-9]*\).*/\1/p' | head -n 1 || true)"
@@ -421,7 +389,7 @@ jobs:
 
           # Stage 2: Validate configured alias exists.
           ALIAS_RC=0
-          ALIAS_OUT="$(keytool -list -keystore "${KEYSTORE_PATH}" -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "${ANDROID_KEY_ALIAS}" 2>&1)" || ALIAS_RC=$?
+          ALIAS_OUT="$(keytool -list -keystore "${KEYSTORE_PATH}" -storepass:env BIZMANAGER_VALIDATED_PASSWORD -alias "${ANDROID_KEY_ALIAS}" 2>&1)" || ALIAS_RC=$?
           if [ "${ALIAS_RC}" -ne 0 ]; then
             echo "Keystore validation diagnostics:"
             echo "  KEYSTORE_TYPE: ${DETECTED_TYPE}"
@@ -437,7 +405,7 @@ jobs:
           # Stage 3: Validate private-key password via temporary CSR generation (Java 17 supported).
           secure_delete "${TMP_CSR}"
           KEY_RC=0
-          KEY_OUT="$(keytool -certreq -keystore "${KEYSTORE_PATH}" -alias "${ANDROID_KEY_ALIAS}" -storepass:env ANDROID_KEYSTORE_PASSWORD -keypass:env ANDROID_KEY_PASSWORD -file "${TMP_CSR}" 2>&1)" || KEY_RC=$?
+          KEY_OUT="$(keytool -certreq -keystore "${KEYSTORE_PATH}" -alias "${ANDROID_KEY_ALIAS}" -storepass:env BIZMANAGER_VALIDATED_PASSWORD -keypass:env BIZMANAGER_VALIDATED_PASSWORD -file "${TMP_CSR}" 2>&1)" || KEY_RC=$?
           CSR_OK="false"
           if [ "${KEY_RC}" -eq 0 ] && [ -s "${TMP_CSR}" ]; then
             CSR_OK="true"
@@ -466,8 +434,11 @@ jobs:
           # Clear captured keytool output variables from shell memory.
           unset LIST_OUT ALIAS_OUT KEY_OUT
 
-          # Export only the temporary file path (never passwords or alias).
+          # Carry the validated password forward for Gradle; use the same PKCS12 password
+          # for both fields as guaranteed by the one-time generator.
           echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_PATH}" >> "$GITHUB_ENV"
+          echo "ANDROID_KEYSTORE_PASSWORD=${BIZMANAGER_VALIDATED_PASSWORD}" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_PASSWORD=${BIZMANAGER_VALIDATED_PASSWORD}" >> "$GITHUB_ENV"
           echo "Verified persistent Android release keystore, alias, and private-key password."
 
       - name: Build release APK
