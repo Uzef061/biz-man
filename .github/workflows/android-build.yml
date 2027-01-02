@@ -452,7 +452,7 @@ jobs:
           # Override 8G local heap in android/gradle.properties for Ubuntu CI runners.
           GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -Dorg.gradle.daemon=false"
           BIZMANAGER_API_URL: https://bizmanager-api-n0cj.onrender.com
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }} (feat(sync): configure production Render API URL via dart-define and simplify Cloud Sync UX)
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
           set -euo pipefail
