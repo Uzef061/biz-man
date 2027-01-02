@@ -77,7 +77,13 @@ class _MainShellState extends State<MainShell> with SingleTickerProviderStateMix
     final parties = context.read<PartyProvider>();
     final ops = context.read<OperationsProvider>();
     final prod = context.read<ProductivityProvider>();
+    final auth = context.read<AuthProvider>();
     final sync = context.read<SyncProvider>();
+    sync.attachAuthTokenProvider(
+      tokenProvider: ({bool forceRefresh = false}) =>
+          auth.refreshAuthToken(forceRefresh: forceRefresh),
+      isGuestProvider: () => auth.isGuest,
+    );
 
     await Future.wait([
       inv.load(bizId),

@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:sqflite/sqflite.dart';
+import '../../core/config/sync_config.dart';
 import '../../core/utils/id_generator.dart';
 import '../../domain/models/sync_conflict.dart';
 import '../../domain/models/sync_item.dart';
@@ -38,6 +39,7 @@ class SyncRepository {
     PreferencesService? prefs,
     SecureTokenService? tokenService,
     this.connectivityCheck,
+    this._tokenProvider,
   })  : _dbHelper = dbHelper ?? DatabaseHelper.instance,
         _apiClient = apiClient ?? SyncApiClient(),
         _prefs = prefs ?? PreferencesService.instance,
@@ -47,7 +49,15 @@ class SyncRepository {
   final SyncApiClient _apiClient;
   final PreferencesService _prefs;
   final SecureTokenService _tokenService;
+  Future<String?> Function({bool forceRefresh})? _tokenProvider;
   final Future<bool> Function()? connectivityCheck;
+
+  /// Attaches a live Firebase ID token provider (never logs or exposes tokens).
+  void setTokenProvider(
+    Future<String?> Function({bool forceRefresh})? provider,
+  ) {
+    _tokenProvider = provider;
+  }
 
   static const Map<String, String> entityTableMap = {
     'business_profile': 'business_profiles',
@@ -193,8 +203,23 @@ class SyncRepository {
     }
   }
 
-  Future<String?> _resolveToken(String? explicit) async {
-    if (explicit != null && explicit.isNotEmpty) return explicit;
+  Future<String?> _resolveToken(
+    String? explicit, {
+    bool forceRefresh = false,
+  }) async {
+    if (explicit != null && explicit.isNotEmpty && !forceRefresh) {
+      return explicit;
+    }
+    if (_tokenProvider != null) {
+      try {
+        final live = await _tokenProvider!(forceRefresh: forceRefresh);
+        if (live != null && live.isNotEmpty) return live;
+      } catch (_) {
+        if (forceRefresh) return null;
+      }
+      if (forceRefresh) return null;
+    }
+    if (forceRefresh) return null;
     try {
       final syncToken = await _tokenService.readSyncBearerToken();
       if (syncToken != null && syncToken.isNotEmpty) return syncToken;
@@ -210,13 +235,39 @@ class SyncRepository {
     String businessId, {
     String? bearerToken,
     bool force = true,
+    bool isGuest = false,
   }) async {
     final pending = await getPendingItems(
       businessId,
       respectBackoff: !force,
     );
     final totalPending = await getPendingCount(businessId);
-    final baseUrl = await _prefs.getSyncBaseUrl();
+
+    if (isGuest) {
+      return SyncRunSummary(
+        success: false,
+        syncedCount: 0,
+        pulledCount: 0,
+        pendingCount: totalPending,
+        conflictCount: await getOpenConflictCount(businessId),
+        message:
+            'Guest mode keeps all data safely on this device. Connect a Google account to enable Cloud Sync.',
+      );
+    }
+
+    final syncEnabled = await _prefs.getCloudSyncEnabled();
+    if (!syncEnabled) {
+      return SyncRunSummary(
+        success: false,
+        syncedCount: 0,
+        pulledCount: 0,
+        pendingCount: totalPending,
+        conflictCount: await getOpenConflictCount(businessId),
+        message: 'Cloud Sync is turned off. All changes stay saved locally.',
+      );
+    }
+
+    final baseUrl = SyncConfig.resolveBaseUrl(await _prefs.getSyncBaseUrl());
 
     if (baseUrl.trim().isEmpty) {
       return SyncRunSummary(
@@ -226,7 +277,7 @@ class SyncRepository {
         pendingCount: totalPending,
         conflictCount: await getOpenConflictCount(businessId),
         message:
-            'Cloud API endpoint is not configured. All changes remain safely stored locally.',
+            'Cloud Sync is not configured in this build yet. All changes remain safely stored locally.',
       );
     }
 
@@ -243,7 +294,10 @@ class SyncRepository {
       );
     }
 
-    final token = await _resolveToken(bearerToken);
+    var token = await _resolveToken(bearerToken);
+    if ((token == null || token.isEmpty) && _tokenProvider != null) {
+      token = await _resolveToken(null, forceRefresh: true);
+    }
     final deviceId = await getOrCreateDeviceId();
     final db = await _dbHelper.database;
     final now = DateTime.now();
@@ -252,14 +306,27 @@ class SyncRepository {
     var syncedCount = 0;
     String? pushError;
 
-    // 1. Push phase
+    // 1. Push phase (with single automatic token-refresh retry on 401/403)
     if (pending.isNotEmpty) {
-      final pushRes = await _apiClient.pushBatch(
+      var pushRes = await _apiClient.pushBatch(
         baseUrl: baseUrl,
         items: pending,
         bearerToken: token,
         deviceId: deviceId,
       );
+
+      if (pushRes.authExpired && _tokenProvider != null) {
+        final refreshed = await _resolveToken(null, forceRefresh: true);
+        if (refreshed != null && refreshed.isNotEmpty && refreshed != token) {
+          token = refreshed;
+          pushRes = await _apiClient.pushBatch(
+            baseUrl: baseUrl,
+            items: pending,
+            bearerToken: token,
+            deviceId: deviceId,
+          );
+        }
+      }
 
       if (pushRes.authExpired) {
         return SyncRunSummary(
@@ -331,19 +398,33 @@ class SyncRepository {
       }
     }
 
-    // 2. Pull phase (incremental multi-device sync)
+    // 2. Pull phase (incremental multi-device sync with single token-refresh retry)
     var pulledCount = 0;
     var conflictsCreated = 0;
     String? pullError;
     if (pushError == null) {
       final sinceCursor = await getLastPullCursor(businessId);
-      final pullRes = await _apiClient.pullChanges(
+      var pullRes = await _apiClient.pullChanges(
         baseUrl: baseUrl,
         businessId: businessId,
         sinceCursor: sinceCursor,
         bearerToken: token,
         deviceId: deviceId,
       );
+
+      if (pullRes.authExpired && _tokenProvider != null) {
+        final refreshed = await _resolveToken(null, forceRefresh: true);
+        if (refreshed != null && refreshed.isNotEmpty && refreshed != token) {
+          token = refreshed;
+          pullRes = await _apiClient.pullChanges(
+            baseUrl: baseUrl,
+            businessId: businessId,
+            sinceCursor: sinceCursor,
+            bearerToken: token,
+            deviceId: deviceId,
+          );
+        }
+      }
 
       if (pullRes.authExpired) {
         return SyncRunSummary(

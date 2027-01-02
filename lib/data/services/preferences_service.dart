@@ -19,6 +19,7 @@ class PreferencesService {
   static const String _keyLowStockAlerts = 'low_stock_alerts';
   static const String _keyDueAlerts = 'due_alerts';
   static const String _keySyncBaseUrl = 'sync_base_url';
+  static const String _keyCloudSyncEnabled = 'cloud_sync_enabled';
   static const String _keyLastSyncedAt = 'last_synced_at';
   static const String _keyLastBackupAt = 'last_backup_at';
   static const String _keyDeviceId = 'device_id';
@@ -74,6 +75,11 @@ class PreferencesService {
       (await _store).getString(_keySyncBaseUrl) ?? '';
   Future<void> setSyncBaseUrl(String url) async =>
       (await _store).setString(_keySyncBaseUrl, url);
+
+  Future<bool> getCloudSyncEnabled() async =>
+      (await _store).getBool(_keyCloudSyncEnabled) ?? true;
+  Future<void> setCloudSyncEnabled(bool enabled) async =>
+      (await _store).setBool(_keyCloudSyncEnabled, enabled);
 
   Future<String?> getLastSyncedAt() async =>
       (await _store).getString(_keyLastSyncedAt);

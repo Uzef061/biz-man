@@ -451,10 +451,14 @@ jobs:
         env:
           # Override 8G local heap in android/gradle.properties for Ubuntu CI runners.
           GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -Dorg.gradle.daemon=false"
+          BIZMANAGER_API_URL: https://bizmanager-api-n0cj.onrender.com
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }} (feat(sync): configure production Render API URL via dart-define and simplify Cloud Sync UX)
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
           set -euo pipefail
-          flutter build apk --release 2>&1 | tee build-apk.log
+          flutter build apk --release \
+            --dart-define=BIZMANAGER_API_URL="${BIZMANAGER_API_URL}" \
+            2>&1 | tee build-apk.log
           APK_PATH="build/app/outputs/flutter-apk/app-release.apk"
           if [ ! -s "${APK_PATH}" ]; then
             echo "ERROR: ${APK_PATH} is missing or empty."
@@ -555,6 +559,7 @@ jobs:
             echo "| Persistent release keystore | ${{ steps.keystore.outcome || 'skipped' }} |"
             echo "| \`flutter build apk --release\` | ${{ steps.build.outcome || 'skipped' }} |"
             echo "| APK signing fingerprints | ${{ steps.fingerprints.outcome || 'skipped' }} |"
+            echo "| Production API URL | \`https://bizmanager-api-n0cj.onrender.com\` |"
             echo ""
             if [ -s build/app/outputs/flutter-apk/app-release.apk ]; then
               APK_SIZE=$(du -h build/app/outputs/flutter-apk/app-release.apk | cut -f1)

@@ -1,4 +1,5 @@
 import 'package:sqflite/sqflite.dart';
+import '../../core/config/sync_config.dart';
 import '../../core/utils/id_generator.dart';
 import '../../domain/models/backup_snapshot.dart';
 import '../database/database_helper.dart';
@@ -41,6 +42,7 @@ class BackupRepository {
     SyncApiClient? apiClient,
     PreferencesService? prefs,
     SecureTokenService? tokenService,
+    this._tokenProvider,
   })  : _dbHelper = dbHelper ?? DatabaseHelper.instance,
         _apiClient = apiClient ?? SyncApiClient(),
         _prefs = prefs ?? PreferencesService.instance,
@@ -50,6 +52,14 @@ class BackupRepository {
   final SyncApiClient _apiClient;
   final PreferencesService _prefs;
   final SecureTokenService _tokenService;
+  Future<String?> Function({bool forceRefresh})? _tokenProvider;
+
+  /// Attaches a live Firebase ID token provider (never logs or exposes tokens).
+  void setTokenProvider(
+    Future<String?> Function({bool forceRefresh})? provider,
+  ) {
+    _tokenProvider = provider;
+  }
 
   static const String appVersion = '1.0.0+1';
 
@@ -329,8 +339,23 @@ class BackupRepository {
     }
   }
 
-  Future<String?> _resolveToken(String? explicit) async {
-    if (explicit != null && explicit.isNotEmpty) return explicit;
+  Future<String?> _resolveToken(
+    String? explicit, {
+    bool forceRefresh = false,
+  }) async {
+    if (explicit != null && explicit.isNotEmpty && !forceRefresh) {
+      return explicit;
+    }
+    if (_tokenProvider != null) {
+      try {
+        final live = await _tokenProvider!(forceRefresh: forceRefresh);
+        if (live != null && live.isNotEmpty) return live;
+      } catch (_) {
+        if (forceRefresh) return null;
+      }
+      if (forceRefresh) return null;
+    }
+    if (forceRefresh) return null;
     try {
       final syncToken = await _tokenService.readSyncBearerToken();
       if (syncToken != null && syncToken.isNotEmpty) return syncToken;
@@ -344,15 +369,42 @@ class BackupRepository {
     String businessId, {
     String ownerUid = '',
     String? bearerToken,
+    bool isGuest = false,
   }) async {
-    final baseUrl = await _prefs.getSyncBaseUrl();
-    final token = await _resolveToken(bearerToken);
+    if (isGuest) {
+      return const BackupOperationResult(
+        success: false,
+        message: 'Connect a Google account to enable Cloud Backup.',
+      );
+    }
+    final baseUrl = SyncConfig.resolveBaseUrl(await _prefs.getSyncBaseUrl());
+    if (baseUrl.trim().isEmpty) {
+      return const BackupOperationResult(
+        success: false,
+        message: 'Cloud Backup is not configured in this build yet.',
+      );
+    }
+    var token = await _resolveToken(bearerToken);
+    if ((token == null || token.isEmpty) && _tokenProvider != null) {
+      token = await _resolveToken(null, forceRefresh: true);
+    }
     final snapshot = await createSnapshot(businessId, ownerUid: ownerUid);
-    final res = await _apiClient.uploadBackup(
+    var res = await _apiClient.uploadBackup(
       baseUrl: baseUrl,
       snapshot: snapshot,
       bearerToken: token,
     );
+    if (res.authExpired && _tokenProvider != null) {
+      final refreshed = await _resolveToken(null, forceRefresh: true);
+      if (refreshed != null && refreshed.isNotEmpty && refreshed != token) {
+        token = refreshed;
+        res = await _apiClient.uploadBackup(
+          baseUrl: baseUrl,
+          snapshot: snapshot,
+          bearerToken: token,
+        );
+      }
+    }
     if (!res.isSuccess) {
       return BackupOperationResult(
         success: false,
@@ -386,14 +438,41 @@ class BackupRepository {
     String businessId, {
     bool allowOverwriteNewerLocal = false,
     String? bearerToken,
+    bool isGuest = false,
   }) async {
-    final baseUrl = await _prefs.getSyncBaseUrl();
-    final token = await _resolveToken(bearerToken);
-    final res = await _apiClient.fetchLatestBackup(
+    if (isGuest) {
+      return const BackupOperationResult(
+        success: false,
+        message: 'Connect a Google account to restore a Cloud Backup.',
+      );
+    }
+    final baseUrl = SyncConfig.resolveBaseUrl(await _prefs.getSyncBaseUrl());
+    if (baseUrl.trim().isEmpty) {
+      return const BackupOperationResult(
+        success: false,
+        message: 'Cloud Backup is not configured in this build yet.',
+      );
+    }
+    var token = await _resolveToken(bearerToken);
+    if ((token == null || token.isEmpty) && _tokenProvider != null) {
+      token = await _resolveToken(null, forceRefresh: true);
+    }
+    var res = await _apiClient.fetchLatestBackup(
       baseUrl: baseUrl,
       businessId: businessId,
       bearerToken: token,
     );
+    if (res.authExpired && _tokenProvider != null) {
+      final refreshed = await _resolveToken(null, forceRefresh: true);
+      if (refreshed != null && refreshed.isNotEmpty && refreshed != token) {
+        token = refreshed;
+        res = await _apiClient.fetchLatestBackup(
+          baseUrl: baseUrl,
+          businessId: businessId,
+          bearerToken: token,
+        );
+      }
+    }
     if (!res.isSuccess || res.snapshot == null) {
       return BackupOperationResult(
         success: false,

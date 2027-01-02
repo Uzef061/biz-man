@@ -290,6 +290,7 @@ class AuthService {
         await _tokenService.saveAuthToken(token);
         return token;
       }
+      if (forceRefresh) return null;
       return await _tokenService.readAuthToken();
     } catch (_) {
       return null;

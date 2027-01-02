@@ -1,4 +1,8 @@
+import 'package:firebase_auth/firebase_auth.dart' hide AuthProvider;
+import 'package:firebase_core/firebase_core.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../../../app.dart';
 import '../../../core/theme/app_colors.dart';
@@ -18,7 +22,10 @@ import '../../providers/sync_provider.dart';
 import '../../providers/theme_provider.dart';
 
 class SettingsScreen extends StatefulWidget {
-  const SettingsScreen({super.key});
+  const SettingsScreen({super.key, this.firebaseIdTokenFetcher});
+
+  /// Optional test hook overriding `FirebaseAuth.instance.currentUser?.getIdToken(true)`.
+  final Future<String?> Function()? firebaseIdTokenFetcher;
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -28,6 +35,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _notifEnabled = true;
   bool _lowStockAlerts = true;
   bool _dueAlerts = true;
+  bool _copyingIdToken = false;
 
   @override
   void initState() {
@@ -95,6 +103,89 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ),
       );
+    }
+  }
+
+  Future<void> _copyFirebaseIdToken() async {
+    if (_copyingIdToken) return;
+    final auth = context.read<AuthProvider>();
+
+    if (auth.isGuest || !auth.isAuthenticated) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Please sign in with Google first to copy a Firebase ID token.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    setState(() => _copyingIdToken = true);
+    try {
+      String? token;
+      if (widget.firebaseIdTokenFetcher != null) {
+        token = await widget.firebaseIdTokenFetcher!();
+      } else {
+        if (Firebase.apps.isEmpty) {
+          throw StateError('Firebase is not initialized.');
+        }
+        final currentUser = FirebaseAuth.instance.currentUser;
+        if (currentUser == null) {
+          if (!mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'No signed-in Firebase user found. Please sign in with Google again.',
+              ),
+            ),
+          );
+          return;
+        }
+        token = await currentUser.getIdToken(true);
+      }
+
+      if (!mounted) return;
+      if (token == null || token.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Unable to retrieve a Firebase ID token. Please try again.',
+            ),
+          ),
+        );
+        return;
+      }
+
+      await Clipboard.setData(ClipboardData(text: token));
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Firebase ID token copied to clipboard.'),
+        ),
+      );
+    } on FirebaseAuthException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Failed to retrieve Firebase ID token (${e.code}).',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Failed to copy Firebase ID token (${e.runtimeType}).',
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _copyingIdToken = false);
+      }
     }
   }
 
@@ -278,12 +369,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
         return 'Pending';
       case SyncVisualState.offline:
         return 'Offline';
+      case SyncVisualState.disabled:
+        return 'Off';
       case SyncVisualState.conflict:
         return 'Conflicts';
       case SyncVisualState.authExpired:
-        return 'Auth Expired';
+        return 'Sign-In Required';
       case SyncVisualState.failed:
-        return 'Failed';
+        return 'Sync Error';
       case SyncVisualState.idle:
         return 'Local';
     }
@@ -301,6 +394,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       case SyncVisualState.failed:
         return AppColors.error;
       case SyncVisualState.offline:
+      case SyncVisualState.disabled:
       case SyncVisualState.idle:
         return AppColors.info;
     }
@@ -398,16 +492,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         const SizedBox(height: 12),
 
-        // Sync & Backup
+        // Sync & Backup (simple user-facing controls; technical config is debug-only)
         AppCard(
           padding: EdgeInsets.zero,
           child: Column(
             children: [
-              ListTile(
-                leading: const Icon(Icons.cloud_sync_outlined),
+              SwitchListTile(
+                secondary: const Icon(Icons.cloud_sync_outlined),
                 title: Row(
                   children: [
-                    const Expanded(child: Text('Cloud Sync API Endpoint')),
+                    const Expanded(child: Text('Cloud Sync')),
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                       decoration: BoxDecoration(
@@ -426,38 +520,33 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ],
                 ),
                 subtitle: Text(
-                  sync.baseUrl.isEmpty
-                      ? 'Not configured (offline-first local mode)'
-                      : sync.baseUrl,
+                  auth.isGuest
+                      ? 'Guest mode saves data offline on this device. Connect Google to sync.'
+                      : (sync.cloudSyncEnabled
+                          ? 'Automatically syncs changes when online'
+                          : 'Off • Changes stay saved locally on this device'),
                 ),
-                trailing: const Icon(Icons.edit_outlined, size: 18),
-                onTap: _editSyncUrl,
-              ),
-              const Divider(),
-              ListTile(
-                leading: const Icon(Icons.vpn_key_outlined),
-                title: const Text('Sync Bearer Token'),
-                subtitle: Text(
-                  sync.hasBearerToken
-                      ? 'Stored securely (Keystore / Keychain)'
-                      : 'Not configured (optional)',
-                ),
-                trailing: const Icon(Icons.edit_outlined, size: 18),
-                onTap: _editSyncToken,
+                value: !auth.isGuest && sync.cloudSyncEnabled,
+                onChanged: auth.isGuest ? null : sync.setCloudSyncEnabled,
               ),
               const Divider(),
               ListTile(
                 leading: const Icon(Icons.sync_rounded),
-                title: Text('Pending Sync Queue: ${sync.pendingCount}'),
+                title: Text('Pending records: ${sync.pendingCount}'),
                 subtitle: Text(
                   [
-                    if (sync.lastSyncedAt != null) 'Last synced: ${sync.lastSyncedAt}'
-                    else 'Changes are stored safely in SQLite',
+                    if (sync.lastSyncedAt != null)
+                      'Last successful sync: ${sync.lastSyncedAt}'
+                    else
+                      'Last successful sync: Not synced yet',
                     if (sync.lastMessage != null) sync.lastMessage!,
                   ].join('\n'),
                 ),
                 trailing: TextButton(
-                  onPressed: biz == null || sync.isSyncing
+                  onPressed: biz == null ||
+                          auth.isGuest ||
+                          !sync.cloudSyncEnabled ||
+                          sync.isSyncing
                       ? null
                       : () async {
                           final summary = await sync.syncNow(biz.id);
@@ -501,7 +590,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ].join('\n'),
                 ),
               ),
-              if (biz != null)
+              if (biz != null && !auth.isGuest)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
                   child: Row(
@@ -550,6 +639,61 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ],
           ),
         ),
+        if (kDebugMode) ...[
+          const SizedBox(height: 12),
+          AppCard(
+            padding: EdgeInsets.zero,
+            child: Column(
+              children: [
+                const ListTile(
+                  leading: Icon(Icons.developer_mode_outlined),
+                  title: Text('Developer Sync Tools (Debug Only)'),
+                  subtitle: Text('Hidden in release builds for ordinary users'),
+                ),
+                const Divider(),
+                ListTile(
+                  leading: const Icon(Icons.dns_outlined),
+                  title: const Text('Cloud Sync API Endpoint'),
+                  subtitle: Text(
+                    sync.effectiveBaseUrl.isEmpty
+                        ? 'Not configured (offline-first local mode)'
+                        : sync.effectiveBaseUrl,
+                  ),
+                  trailing: const Icon(Icons.edit_outlined, size: 18),
+                  onTap: _editSyncUrl,
+                ),
+                const Divider(),
+                ListTile(
+                  leading: const Icon(Icons.vpn_key_outlined),
+                  title: const Text('Sync Bearer Token Override'),
+                  subtitle: Text(
+                    sync.hasBearerToken
+                        ? 'Stored securely (Keystore / Keychain)'
+                        : 'Automatic Firebase ID token',
+                  ),
+                  trailing: const Icon(Icons.edit_outlined, size: 18),
+                  onTap: _editSyncToken,
+                ),
+                const Divider(),
+                ListTile(
+                  leading: const Icon(Icons.copy_rounded),
+                  title: const Text('Copy Firebase ID Token'),
+                  subtitle: const Text(
+                    'Debug tool • Copies a refreshed ID token to clipboard',
+                  ),
+                  trailing: _copyingIdToken
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.chevron_right),
+                  onTap: _copyingIdToken ? null : _copyFirebaseIdToken,
+                ),
+              ],
+            ),
+          ),
+        ],
         const SizedBox(height: 12),
 
         // Notifications

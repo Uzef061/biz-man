@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:biz_manager/core/config/sync_config.dart';
 import 'package:biz_manager/data/database/database_helper.dart';
 import 'package:biz_manager/data/repositories/accounting_repository.dart';
 import 'package:biz_manager/data/repositories/backup_repository.dart';
@@ -786,6 +787,120 @@ void main() {
       expect(SyncRepository.computeBackoffDuration(3), const Duration(minutes: 10));
       expect(SyncRepository.computeBackoffDuration(4), const Duration(minutes: 30));
       expect(SyncRepository.computeBackoffDuration(8), const Duration(hours: 2));
+    });
+
+    test('Production Cloud Sync auto-attaches Firebase ID token, refreshes on 401 and retries once', () async {
+      await PreferencesService.instance.setSyncBaseUrl('https://sync.example.com');
+      final biz = await bizRepo.createBusinessProfile(
+        ownerUserId: 'u1',
+        name: 'Auto Token Store',
+        businessType: 'Retail Shop',
+      );
+      final receivedHeaders = <String?>[];
+      var refreshCalls = 0;
+
+      final client = SyncApiClient(
+        client: MockClient((req) async {
+          final authHeader = req.headers['authorization'] ?? req.headers['Authorization'];
+          receivedHeaders.add(authHeader);
+          if (authHeader == 'Bearer expired-fb-token') {
+            return http.Response('Unauthorized', 401);
+          }
+          if (req.url.path == '/sync/batch') {
+            final ops = (jsonDecode(req.body)['operations'] as List<dynamic>);
+            return http.Response(
+              jsonEncode({'synced_ids': ops.map((o) => o['id']).toList(), 'errors': {}}),
+              200,
+            );
+          }
+          return http.Response(
+            jsonEncode({'changes': [], 'next_cursor': 'c-after-refresh'}),
+            200,
+          );
+        }),
+      );
+
+      final syncRepo = SyncRepository(
+        apiClient: client,
+        tokenService: tokenService,
+        connectivityCheck: () async => true,
+        tokenProvider: ({bool forceRefresh = false}) async {
+          if (forceRefresh) {
+            refreshCalls++;
+            return 'fresh-fb-token';
+          }
+          return 'expired-fb-token';
+        },
+      );
+
+      final summary = await syncRepo.syncNow(biz.id);
+      expect(summary.success, isTrue);
+      expect(summary.authExpired, isFalse);
+      expect(refreshCalls, 1);
+      expect(receivedHeaders.first, 'Bearer expired-fb-token');
+      expect(receivedHeaders, contains('Bearer fresh-fb-token'));
+    });
+
+    test('Guest offline sync makes zero network requests and disabled sync / network failure preserve queue', () async {
+      await PreferencesService.instance.setSyncBaseUrl('https://sync.example.com');
+      final biz = await bizRepo.createBusinessProfile(
+        ownerUserId: 'u1',
+        name: 'Guest Local Store',
+        businessType: 'Grocery Store',
+      );
+      var httpCalls = 0;
+      var failNetwork = true;
+      final client = SyncApiClient(
+        client: MockClient((_) async {
+          httpCalls++;
+          if (failNetwork) throw Exception('Connection reset');
+          return http.Response('Server Error', 500);
+        }),
+      );
+      final syncRepo = SyncRepository(
+        apiClient: client,
+        tokenService: tokenService,
+        connectivityCheck: () async => true,
+      );
+
+      // Guest mode -> zero network calls, zero auth error
+      final guestRes = await syncRepo.syncNow(biz.id, isGuest: true);
+      expect(guestRes.authExpired, isFalse);
+      expect(guestRes.pendingCount, greaterThan(0));
+      expect(httpCalls, 0);
+
+      // Disabled toggle -> zero network calls, records kept safe locally
+      await PreferencesService.instance.setCloudSyncEnabled(false);
+      final disabledRes = await syncRepo.syncNow(biz.id);
+      expect(disabledRes.authExpired, isFalse);
+      expect(disabledRes.message, contains('turned off'));
+      expect(httpCalls, 0);
+
+      // Network failure with sync enabled -> retains pending queue & records backoff
+      await PreferencesService.instance.setCloudSyncEnabled(true);
+      final failRes = await syncRepo.syncNow(biz.id);
+      expect(failRes.success, isFalse);
+      expect(failRes.authExpired, isFalse);
+      expect(httpCalls, greaterThan(0));
+      expect(await syncRepo.getPendingCount(biz.id), greaterThan(0));
+
+      // HTTP 500 failure -> preserves queue without losing data
+      failNetwork = false;
+      final srvFail = await syncRepo.syncNow(biz.id);
+      expect(srvFail.success, isFalse);
+      expect(srvFail.authExpired, isFalse);
+      expect(await syncRepo.getPendingCount(biz.id), greaterThan(0));
+    });
+
+    test('SyncConfig resolves compile-time BIZMANAGER_API_URL and defaults safely to empty', () {
+      const configured = String.fromEnvironment('BIZMANAGER_API_URL');
+      expect(SyncConfig.defaultApiBaseUrl, configured);
+      expect(SyncConfig.resolveBaseUrl(''), configured);
+      if (configured.isEmpty) {
+        expect(SyncConfig.resolveBaseUrl(''), isEmpty);
+      } else {
+        expect(SyncConfig.resolveBaseUrl(''), startsWith('https://'));
+      }
     });
   });
 }

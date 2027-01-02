@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
+import '../../core/config/sync_config.dart';
 import '../../data/repositories/backup_repository.dart';
 import '../../data/repositories/sync_repository.dart';
 import '../../data/services/preferences_service.dart';
@@ -10,6 +11,7 @@ import '../../domain/models/sync_conflict.dart';
 
 enum SyncVisualState {
   idle,
+  disabled,
   offline,
   pending,
   syncing,
@@ -37,6 +39,7 @@ class SyncProvider extends ChangeNotifier {
 
   StreamSubscription<List<ConnectivityResult>>? _connSub;
   String? _monitoredBusinessId;
+  bool Function()? _isGuestProvider;
 
   int _pendingCount = 0;
   bool _isSyncing = false;
@@ -44,6 +47,7 @@ class SyncProvider extends ChangeNotifier {
   bool _isRestoring = false;
   bool _authExpired = false;
   bool _isOffline = false;
+  bool _cloudSyncEnabled = true;
   String? _lastMessage;
   String? _lastSyncedAt;
   String? _lastBackupAt;
@@ -59,24 +63,42 @@ class SyncProvider extends ChangeNotifier {
   bool get isRestoring => _isRestoring;
   bool get authExpired => _authExpired;
   bool get isOffline => _isOffline;
+  bool get cloudSyncEnabled => _cloudSyncEnabled;
   String? get lastMessage => _lastMessage;
   String? get lastSyncedAt => _lastSyncedAt;
   String? get lastBackupAt => _lastBackupAt;
   String? get lastBackupMessage => _lastBackupMessage;
   String get baseUrl => _baseUrl;
+  String get effectiveBaseUrl => SyncConfig.resolveBaseUrl(_baseUrl);
+  bool get hasConfiguredEndpoint => effectiveBaseUrl.trim().isNotEmpty;
   bool get hasBearerToken => _hasBearerToken;
   List<SyncConflict> get openConflicts => _openConflicts;
   int get openConflictCount => _openConflicts.length;
 
+  /// Connects SyncProvider to the active AuthProvider so Firebase ID tokens
+  /// are fetched and refreshed automatically without user configuration.
+  void attachAuthTokenProvider({
+    required Future<String?> Function({bool forceRefresh}) tokenProvider,
+    required bool Function() isGuestProvider,
+  }) {
+    _isGuestProvider = isGuestProvider;
+    _repo.setTokenProvider(tokenProvider);
+    _backupRepo.setTokenProvider(tokenProvider);
+  }
+
+  bool _isGuestMode() => _isGuestProvider?.call() ?? false;
+
   SyncVisualState get visualState {
     if (_isSyncing) return SyncVisualState.syncing;
+    if (_isGuestMode()) return SyncVisualState.idle;
+    if (!_cloudSyncEnabled) return SyncVisualState.disabled;
     if (_authExpired) return SyncVisualState.authExpired;
     if (_openConflicts.isNotEmpty) return SyncVisualState.conflict;
     if (_isOffline) return SyncVisualState.offline;
-    if (_pendingCount > 0) return SyncVisualState.pending;
     if (_lastMessage != null && _lastMessage!.toLowerCase().contains('fail')) {
       return SyncVisualState.failed;
     }
+    if (_pendingCount > 0) return SyncVisualState.pending;
     if (_lastSyncedAt != null) return SyncVisualState.synced;
     return SyncVisualState.idle;
   }
@@ -93,9 +115,11 @@ class SyncProvider extends ChangeNotifier {
         _isOffline = !online;
         notifyListeners();
         if (online &&
+            !_isGuestMode() &&
+            _cloudSyncEnabled &&
             !_isSyncing &&
             !_authExpired &&
-            _baseUrl.isNotEmpty &&
+            hasConfiguredEndpoint &&
             _pendingCount > 0) {
           unawaited(syncNow(businessId, force: false));
         }
@@ -124,6 +148,7 @@ class SyncProvider extends ChangeNotifier {
     final lastSynced = await _prefs.getLastSyncedAt();
     final lastBackup = await _repo.getLastBackupAt(businessId);
     final url = await _prefs.getSyncBaseUrl();
+    final enabled = await _prefs.getCloudSyncEnabled();
     bool hasToken = false;
     try {
       final token = await _tokenService.readSyncBearerToken();
@@ -137,7 +162,19 @@ class SyncProvider extends ChangeNotifier {
     _lastSyncedAt = lastSynced;
     _lastBackupAt = lastBackup;
     _baseUrl = url;
+    _cloudSyncEnabled = enabled;
     _hasBearerToken = hasToken;
+    notifyListeners();
+  }
+
+  Future<void> setCloudSyncEnabled(bool enabled) async {
+    _cloudSyncEnabled = enabled;
+    await _prefs.setCloudSyncEnabled(enabled);
+    if (!enabled) {
+      _lastMessage = 'Cloud Sync is turned off. All changes stay saved locally.';
+    } else if (_lastMessage?.contains('turned off') == true) {
+      _lastMessage = null;
+    }
     notifyListeners();
   }
 
@@ -210,6 +247,7 @@ class SyncProvider extends ChangeNotifier {
         businessId,
         bearerToken: bearerToken,
         force: force,
+        isGuest: _isGuestMode(),
       );
       _pendingCount = summary.pendingCount;
       _lastMessage = summary.message;
@@ -237,6 +275,7 @@ class SyncProvider extends ChangeNotifier {
         businessId,
         ownerUid: ownerUid,
         bearerToken: bearerToken,
+        isGuest: _isGuestMode(),
       );
       _lastBackupMessage = result.message;
       _authExpired = result.authExpired;
@@ -263,6 +302,7 @@ class SyncProvider extends ChangeNotifier {
         businessId,
         allowOverwriteNewerLocal: allowOverwriteNewerLocal,
         bearerToken: bearerToken,
+        isGuest: _isGuestMode(),
       );
       _lastBackupMessage = result.message;
       _authExpired = result.authExpired;
