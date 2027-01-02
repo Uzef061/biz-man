@@ -210,14 +210,16 @@ class SyncRepository {
     if (explicit != null && explicit.isNotEmpty && !forceRefresh) {
       return explicit;
     }
+    // When Firebase auth is attached, it is the source of truth. Never
+    // prefer an old manually saved bearer token over the active Firebase user.
     if (_tokenProvider != null) {
       try {
         final live = await _tokenProvider!(forceRefresh: forceRefresh);
         if (live != null && live.isNotEmpty) return live;
       } catch (_) {
-        if (forceRefresh) return null;
+        return null;
       }
-      if (forceRefresh) return null;
+      return null;
     }
     if (forceRefresh) return null;
     try {
@@ -305,6 +307,7 @@ class SyncRepository {
 
     var syncedCount = 0;
     String? pushError;
+    String? firstRecordError;
 
     // 1. Push phase (with single automatic token-refresh retry on 401/403)
     if (pending.isNotEmpty) {
@@ -395,6 +398,9 @@ class SyncRepository {
           }
         });
         syncedCount = pushRes.syncedIds.length;
+        if (pushRes.errorsById.isNotEmpty) {
+          firstRecordError = pushRes.errorsById.values.first;
+        }
       }
     }
 
@@ -503,13 +509,16 @@ class SyncRepository {
       );
     }
     if (remaining > 0) {
+      final recordError = firstRecordError;
       return SyncRunSummary(
         success: false,
         syncedCount: syncedCount,
         pulledCount: pulledCount,
         pendingCount: remaining,
         conflictCount: openConflicts,
-        message: 'Synced $syncedCount record(s); $remaining still pending.',
+        message: recordError == null
+            ? 'Synced $syncedCount record(s); $remaining still pending.'
+            : 'Synced $syncedCount record(s); $remaining still pending. Server rejection: $recordError',
       );
     }
     return SyncRunSummary(
