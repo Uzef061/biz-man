@@ -12,6 +12,11 @@ function getEnv() {
     .split(',')
     .map((o) => o.trim())
     .filter(Boolean);
+  const dnsServers = (process.env.DNS_SERVERS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const useGoogleDns = (process.env.USE_GOOGLE_DNS || '').trim().toLowerCase() === 'true';
 
   return {
     nodeEnv,
@@ -19,6 +24,8 @@ function getEnv() {
     port: Number.isFinite(port) && port > 0 ? port : 5000,
     mongoUri,
     allowedOrigins,
+    dnsServers,
+    useGoogleDns,
     demoMode: process.env.DEMO_MODE === 'true' && !isProduction,
     firebaseProjectId: (process.env.FIREBASE_PROJECT_ID || '').trim(),
     firebaseClientEmail: (process.env.FIREBASE_CLIENT_EMAIL || '').trim(),

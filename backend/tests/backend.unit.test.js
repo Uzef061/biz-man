@@ -1,3 +1,5 @@
+const dns = require('node:dns');
+const mongoose = require('mongoose');
 const request = require('supertest');
 const { computeTablesChecksum } = require('../src/utils/checksum');
 const {
@@ -7,6 +9,11 @@ const {
 } = require('../src/validators/syncValidator');
 const { validateBackupPayload } = require('../src/validators/backupValidator');
 const { validateProductionConfig } = require('../src/config/env');
+const {
+  configureDnsServers,
+  verifySrvResolution,
+  DEFAULT_GOOGLE_DNS_SERVERS,
+} = require('../src/config/dns');
 const { connectDatabase } = require('../src/config/db');
 const { createApp } = require('../src/app');
 
@@ -182,6 +189,168 @@ describe('BizManager Backend Unit Tests', () => {
       expect(badPayload.status).toBe(400);
     } finally {
       process.env.NODE_ENV = prevEnv;
+    }
+  });
+
+  test('configureDnsServers stays default unless explicitly enabled and validates IPs', () => {
+    const spy = jest.spyOn(dns, 'setServers').mockImplementation(() => {});
+    try {
+      const none = configureDnsServers({ dnsServers: [], useGoogleDns: false });
+      expect(none).toEqual({ applied: false, servers: [] });
+      expect(spy).not.toHaveBeenCalled();
+
+      const google = configureDnsServers({ dnsServers: [], useGoogleDns: true });
+      expect(google).toEqual({ applied: true, servers: DEFAULT_GOOGLE_DNS_SERVERS });
+      expect(spy).toHaveBeenCalledWith(['8.8.8.8', '8.8.4.4']);
+
+      spy.mockClear();
+      const custom = configureDnsServers({
+        dnsServers: [' 8.8.8.8 ', '1.1.1.1'],
+        useGoogleDns: true,
+      });
+      expect(custom).toEqual({ applied: true, servers: ['8.8.8.8', '1.1.1.1'] });
+      expect(spy).toHaveBeenCalledWith(['8.8.8.8', '1.1.1.1']);
+
+      spy.mockClear();
+      expect(() =>
+        configureDnsServers({ dnsServers: ['not-an-ip'], useGoogleDns: false })
+      ).toThrow(/Invalid DNS server IP address/);
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test('verifySrvResolution checks _mongodb._tcp.<host> for SRV URIs without leaking secrets', async () => {
+    const srvSpy = jest
+      .spyOn(dns.promises, 'resolveSrv')
+      .mockResolvedValue([{ name: 'shard-00.example.mongodb.net', port: 27017 }]);
+
+    try {
+      const skipped = await verifySrvResolution('mongodb://localhost:27017/bizmanager');
+      expect(skipped).toEqual({ checked: false, reason: 'not-srv' });
+      expect(srvSpy).not.toHaveBeenCalled();
+
+      const ok = await verifySrvResolution(
+        'mongodb+srv://user:super-secret@cluster0.example.mongodb.net/bizmanager'
+      );
+      expect(ok).toEqual({
+        checked: true,
+        recordName: '_mongodb._tcp.cluster0.example.mongodb.net',
+        recordCount: 1,
+      });
+      expect(srvSpy).toHaveBeenCalledWith(
+        '_mongodb._tcp.cluster0.example.mongodb.net'
+      );
+
+      srvSpy.mockResolvedValueOnce([]);
+      await expect(
+        verifySrvResolution('mongodb+srv://user:super-secret@empty.example.mongodb.net/db')
+      ).rejects.toThrow(/returned no records/);
+
+      try {
+        await verifySrvResolution('mongodb+srv://user:super-secret@[bad-host/db');
+        throw new Error('Expected invalid URI error');
+      } catch (err) {
+        expect(err.message).toBe('Invalid MongoDB SRV URI format.');
+        expect(err.message).not.toContain('super-secret');
+      }
+    } finally {
+      srvSpy.mockRestore();
+    }
+  });
+
+  test('connectDatabase configures DNS and verifies SRV strictly before mongoose.connect', async () => {
+    const prevGoogleDns = process.env.USE_GOOGLE_DNS;
+    const prevDnsServers = process.env.DNS_SERVERS;
+    const callOrder = [];
+
+    const dnsSpy = jest.spyOn(dns, 'setServers').mockImplementation((servers) => {
+      callOrder.push({ fn: 'dns.setServers', servers });
+    });
+    const srvSpy = jest.spyOn(dns.promises, 'resolveSrv').mockImplementation(async (name) => {
+      callOrder.push({ fn: 'dns.promises.resolveSrv', name });
+      return [{ name: 'shard-00.placeholder.invalid', port: 27017 }];
+    });
+    const connectSpy = jest.spyOn(mongoose, 'connect').mockImplementation(async (_uri, opts) => {
+      callOrder.push({ fn: 'mongoose.connect', opts });
+      return mongoose;
+    });
+
+    try {
+      process.env.USE_GOOGLE_DNS = 'true';
+      process.env.DNS_SERVERS = '8.8.8.8';
+
+      await connectDatabase({
+        uriOverride: 'mongodb+srv://placeholder.invalid/bizmanager',
+        allowMemoryFallback: false,
+      });
+
+      expect(callOrder.map((c) => c.fn)).toEqual([
+        'dns.setServers',
+        'dns.promises.resolveSrv',
+        'mongoose.connect',
+      ]);
+      expect(callOrder[0].servers).toEqual(['8.8.8.8']);
+      expect(callOrder[1].name).toBe('_mongodb._tcp.placeholder.invalid');
+      expect(callOrder[2].opts).toEqual({ serverSelectionTimeoutMS: 10000 });
+    } finally {
+      dnsSpy.mockRestore();
+      srvSpy.mockRestore();
+      connectSpy.mockRestore();
+      if (prevGoogleDns === undefined) delete process.env.USE_GOOGLE_DNS;
+      else process.env.USE_GOOGLE_DNS = prevGoogleDns;
+      if (prevDnsServers === undefined) delete process.env.DNS_SERVERS;
+      else process.env.DNS_SERVERS = prevDnsServers;
+    }
+  });
+
+  test('server.js configures node:dns before importing Mongoose or db/app modules', () => {
+    const prevDnsServers = process.env.DNS_SERVERS;
+    const prevGoogleDns = process.env.USE_GOOGLE_DNS;
+    const loadOrder = [];
+
+    try {
+      process.env.DNS_SERVERS = '8.8.8.8';
+      process.env.USE_GOOGLE_DNS = 'false';
+
+      jest.isolateModules(() => {
+        jest.doMock('node:dns', () => ({
+          setServers: (servers) => loadOrder.push({ step: 'dns.setServers', servers }),
+          promises: { resolveSrv: jest.fn() },
+        }));
+        jest.doMock('../src/config/db', () => {
+          loadOrder.push({ step: 'require:db' });
+          return { connectDatabase: jest.fn(), disconnectDatabase: jest.fn() };
+        });
+        jest.doMock('../src/config/firebase', () => {
+          loadOrder.push({ step: 'require:firebase' });
+          return { initFirebaseAdmin: jest.fn() };
+        });
+        jest.doMock('../src/app', () => {
+          loadOrder.push({ step: 'require:app' });
+          return { createApp: jest.fn() };
+        });
+
+        require('../src/server');
+      });
+
+      expect(loadOrder[0]).toEqual({ step: 'dns.setServers', servers: ['8.8.8.8'] });
+      expect(loadOrder.map((e) => e.step)).toEqual([
+        'dns.setServers',
+        'require:db',
+        'require:firebase',
+        'require:app',
+      ]);
+    } finally {
+      jest.dontMock('node:dns');
+      jest.dontMock('../src/config/db');
+      jest.dontMock('../src/config/firebase');
+      jest.dontMock('../src/app');
+      if (prevDnsServers === undefined) delete process.env.DNS_SERVERS;
+      else process.env.DNS_SERVERS = prevDnsServers;
+      if (prevGoogleDns === undefined) delete process.env.USE_GOOGLE_DNS;
+      else process.env.USE_GOOGLE_DNS = prevGoogleDns;
     }
   });
 });

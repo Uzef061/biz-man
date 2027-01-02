@@ -1,5 +1,6 @@
 const mongoose = require('mongoose');
 const { getEnv } = require('./env');
+const { configureDnsServers, verifySrvResolution } = require('./dns');
 
 let memoryServerInstance = null;
 
@@ -7,7 +8,11 @@ let memoryServerInstance = null;
  * Connects to MongoDB via MONGODB_URI.
  * Strictly forbids mongodb-memory-server fallback in production!
  */
-async function connectDatabase({ uriOverride, allowMemoryFallback } = {}) {
+async function connectDatabase({
+  uriOverride,
+  allowMemoryFallback,
+  skipSrvCheck = false,
+} = {}) {
   const env = getEnv();
   const uri = (uriOverride !== undefined ? uriOverride : env.mongoUri).trim();
   const canUseMemory =
@@ -27,6 +32,15 @@ async function connectDatabase({ uriOverride, allowMemoryFallback } = {}) {
     const memUri = memoryServerInstance.getUri();
     await mongoose.connect(memUri, { serverSelectionTimeoutMS: 10000 });
     return mongoose.connection;
+  }
+
+  configureDnsServers({
+    dnsServers: env.dnsServers,
+    useGoogleDns: env.useGoogleDns,
+  });
+
+  if (!skipSrvCheck) {
+    await verifySrvResolution(uri);
   }
 
   await mongoose.connect(uri, {
