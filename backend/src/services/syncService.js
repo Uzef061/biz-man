@@ -202,6 +202,14 @@ async function processBatch({ ownerUid, deviceId = '', operations }) {
 
       syncedIds.push(op.id);
     } catch (err) {
+      // Log only safe diagnostic metadata: never log tokens, payloads, or MongoDB URIs.
+      console.error('[Sync] Operation processing failed', {
+        errorName: err && err.name ? err.name : 'Error',
+        errorCode: err && err.code !== undefined ? String(err.code) : null,
+        errorMessage: err && err.message ? String(err.message).slice(0, 500) : 'Unknown error',
+        entityType: op && op.entity_type ? op.entity_type : null,
+        operation: op && op.operation ? op.operation : null,
+      });
       errors[op.id] =
         err && err.statusCode === 403
           ? err.message
