@@ -43,6 +43,15 @@ Future<void> main() async {
   final authProvider = AuthProvider();
   await authProvider.initialize();
 
+  // Always use the active Firebase session's ID token for cloud sync.
+  // This takes precedence over any stale manually saved bearer token and
+  // allows SyncRepository to refresh the token automatically after 401/403.
+  final syncProvider = SyncProvider()
+    ..attachAuthTokenProvider(
+      tokenProvider: authProvider.refreshAuthToken,
+      isGuestProvider: () => authProvider.isGuest,
+    );
+
   runApp(
     MultiProvider(
       providers: [
@@ -53,7 +62,7 @@ Future<void> main() async {
         ChangeNotifierProvider(create: (_) => PartyProvider()),
         ChangeNotifierProvider(create: (_) => OperationsProvider()),
         ChangeNotifierProvider(create: (_) => ProductivityProvider()),
-        ChangeNotifierProvider(create: (_) => SyncProvider()),
+        ChangeNotifierProvider.value(value: syncProvider),
       ],
       child: const BizManagerApp(),
     ),
