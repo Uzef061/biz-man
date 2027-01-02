@@ -60,12 +60,14 @@ class SyncPullResult {
   const SyncPullResult({
     required this.changes,
     this.nextCursor,
+    this.hasMore = false,
     this.generalError,
     this.authExpired = false,
   });
 
   final List<RemoteSyncChange> changes;
   final String? nextCursor;
+  final bool hasMore;
   final String? generalError;
   final bool authExpired;
 }
@@ -291,6 +293,7 @@ class SyncApiClient {
         return SyncPullResult(
           changes: changes,
           nextCursor: decoded['next_cursor'] as String?,
+          hasMore: decoded['has_more'] == true,
         );
       }
       return SyncPullResult(

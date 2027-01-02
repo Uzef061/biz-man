@@ -172,6 +172,7 @@ class InventoryRepository {
         payload: product.toMap(),
       );
     });
+    _dbHelper.notifySyncCommitted(businessId);
     return product;
   }
 
@@ -199,6 +200,7 @@ class InventoryRepository {
         version: updated.version,
       );
     });
+    _dbHelper.notifySyncCommitted(updated.businessId);
     return updated;
   }
 
@@ -377,6 +379,7 @@ class InventoryRepository {
         version: updated.version,
       );
     });
+    _dbHelper.notifySyncCommitted(businessId);
   }
 
   Future<List<InventoryMovement>> getMovements(

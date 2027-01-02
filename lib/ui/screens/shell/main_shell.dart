@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../data/database/database_helper.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/business_provider.dart';
 import '../../providers/inventory_provider.dart';
@@ -35,9 +37,16 @@ class MainShell extends StatefulWidget {
   State<MainShell> createState() => _MainShellState();
 }
 
-class _MainShellState extends State<MainShell> with SingleTickerProviderStateMixin {
+class _MainShellState extends State<MainShell>
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   int _selectedIndex = 0;
   late final AnimationController _syncRotateCtrl;
+  SyncProvider? _wiredSync;
+  String? _activeBizId;
+  bool _initialAutoSyncTriggered = false;
+  bool _isRefreshingRemote = false;
+  void Function(String businessId)? _syncCommittedHandler;
+  Future<void> Function(String businessId, int pulledCount)? _remoteChangesHandler;
 
   static const List<_NavItem> _sections = [
     _NavItem('Dashboard', Icons.dashboard_outlined, Icons.dashboard_rounded),
@@ -57,15 +66,79 @@ class _MainShellState extends State<MainShell> with SingleTickerProviderStateMix
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _syncRotateCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 900),
     );
+    _syncCommittedHandler = _handleLocalSyncCommitted;
+    _remoteChangesHandler = _handleRemoteChangesApplied;
+    DatabaseHelper.instance.onSyncCommitted = _syncCommittedHandler;
     WidgetsBinding.instance.addPostFrameCallback((_) => _refreshAll());
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final bizId = _activeBizId;
+    final sync = _wiredSync;
+    if (bizId == null || sync == null || !mounted) return;
+    final auth = context.read<AuthProvider>();
+
+    if (state == AppLifecycleState.resumed) {
+      if (!auth.isGuest && sync.cloudSyncEnabled && sync.hasConfiguredEndpoint) {
+        sync.startConnectivityMonitor(bizId);
+        sync.scheduleDebouncedSync(bizId);
+      }
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      sync.pauseTimers();
+    }
+  }
+
+  void _handleLocalSyncCommitted(String businessId) {
+    if (!mounted) return;
+    final activeBiz = context.read<BusinessProvider>().businessId;
+    final auth = context.read<AuthProvider>();
+    if (activeBiz != businessId || auth.isGuest) return;
+    context.read<SyncProvider>().scheduleDebouncedSync(businessId);
+  }
+
+  Future<void> _handleRemoteChangesApplied(
+    String businessId,
+    int pulledCount,
+  ) async {
+    if (!mounted || pulledCount <= 0 || _isRefreshingRemote) return;
+    final activeBiz = context.read<BusinessProvider>().businessId;
+    if (activeBiz != businessId) return;
+    _isRefreshingRemote = true;
+    try {
+      final inv = context.read<InventoryProvider>();
+      final parties = context.read<PartyProvider>();
+      final ops = context.read<OperationsProvider>();
+      final prod = context.read<ProductivityProvider>();
+      // Read-only provider reloads; never enqueue sync writes -> zero feedback loops.
+      await Future.wait([
+        inv.load(businessId),
+        parties.load(businessId),
+        ops.loadAll(businessId),
+        prod.load(businessId),
+      ]);
+    } finally {
+      _isRefreshingRemote = false;
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    if (identical(DatabaseHelper.instance.onSyncCommitted, _syncCommittedHandler)) {
+      DatabaseHelper.instance.onSyncCommitted = null;
+    }
+    if (identical(_wiredSync?.onRemoteChangesApplied, _remoteChangesHandler)) {
+      _wiredSync?.onRemoteChangesApplied = null;
+      _wiredSync?.pauseTimers();
+      _wiredSync?.stopConnectivityMonitor();
+    }
     _syncRotateCtrl.dispose();
     super.dispose();
   }
@@ -79,6 +152,15 @@ class _MainShellState extends State<MainShell> with SingleTickerProviderStateMix
     final prod = context.read<ProductivityProvider>();
     final auth = context.read<AuthProvider>();
     final sync = context.read<SyncProvider>();
+
+    if (_activeBizId != null && _activeBizId != bizId) {
+      _wiredSync?.pauseTimers();
+      _wiredSync?.stopConnectivityMonitor();
+      _initialAutoSyncTriggered = false;
+    }
+    _activeBizId = bizId;
+    _wiredSync = sync;
+    sync.onRemoteChangesApplied = _remoteChangesHandler;
     sync.attachAuthTokenProvider(
       tokenProvider: ({bool forceRefresh = false}) =>
           auth.refreshAuthToken(forceRefresh: forceRefresh),
@@ -93,7 +175,18 @@ class _MainShellState extends State<MainShell> with SingleTickerProviderStateMix
       sync.refresh(bizId),
     ]);
     await prod.syncScheduledReminders(bizId);
-    sync.startConnectivityMonitor(bizId);
+    if (!auth.isGuest) {
+      sync.startConnectivityMonitor(bizId);
+      if (!_initialAutoSyncTriggered &&
+          sync.cloudSyncEnabled &&
+          sync.hasConfiguredEndpoint) {
+        _initialAutoSyncTriggered = true;
+        unawaited(sync.syncNow(bizId, force: false));
+      }
+    } else {
+      sync.stopConnectivityMonitor();
+      sync.pauseTimers();
+    }
     await prod.refreshSmartAlerts(
       businessId: bizId,
       lowStockProducts: inv.lowStockProducts,

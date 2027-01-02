@@ -92,6 +92,10 @@ class SyncRepository {
     'ledger_entry',
   };
 
+  static const int pushBatchSize = 200;
+  static const int maxPushBatchesPerRun = 10;
+  static const int maxPullPagesPerRun = 10;
+
   /// Capped exponential backoff schedule: 30s, 2m, 10m, 30m, 2h.
   static Duration computeBackoffDuration(int retryCount) {
     switch (retryCount) {
@@ -131,9 +135,38 @@ class SyncRepository {
           ? [businessId, DateTime.now().toIso8601String()]
           : [businessId],
       orderBy: 'created_at ASC',
-      limit: 200,
+      limit: pushBatchSize,
     );
     return rows.map(SyncItem.fromMap).toList();
+  }
+
+  /// Returns the earliest scheduled retry timestamp among failed items for [businessId].
+  Future<DateTime?> getEarliestNextRetryAt(String businessId) async {
+    final db = await _dbHelper.database;
+    final rows = await db.rawQuery(
+      "SELECT MIN(next_retry_at) AS next_retry FROM sync_queue "
+      "WHERE business_id = ? AND status = 'failed' AND next_retry_at IS NOT NULL",
+      [businessId],
+    );
+    if (rows.isEmpty) return null;
+    final raw = rows.first['next_retry'] as String?;
+    if (raw == null || raw.isEmpty) return null;
+    return DateTime.tryParse(raw);
+  }
+
+  /// Returns the last successful sync timestamp strictly scoped to [businessId]
+  /// from SQLite `sync_state.last_push_at` (never global SharedPreferences).
+  Future<String?> getLastSyncedAt(String businessId) async {
+    final db = await _dbHelper.database;
+    final rows = await db.query(
+      'sync_state',
+      columns: ['last_push_at'],
+      where: 'business_id = ?',
+      whereArgs: [businessId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return rows.first['last_push_at'] as String?;
   }
 
   Future<int> getPendingCount(String businessId) async {
@@ -239,10 +272,6 @@ class SyncRepository {
     bool force = true,
     bool isGuest = false,
   }) async {
-    final pending = await getPendingItems(
-      businessId,
-      respectBackoff: !force,
-    );
     final totalPending = await getPendingCount(businessId);
 
     if (isGuest) {
@@ -309,11 +338,21 @@ class SyncRepository {
     String? pushError;
     String? firstRecordError;
 
-    // 1. Push phase (with single automatic token-refresh retry on 401/403)
-    if (pending.isNotEmpty) {
+    // 1. Push phase: drain >200 pending records in bounded batches with single
+    //    automatic token-refresh retry on 401/403.
+    var pushBatches = 0;
+    while (pushBatches < maxPushBatchesPerRun) {
+      final batch = await getPendingItems(
+        businessId,
+        respectBackoff: !force,
+      );
+      if (batch.isEmpty) break;
+      pushBatches++;
+      final batchIds = batch.map((e) => e.id).toSet();
+
       var pushRes = await _apiClient.pushBatch(
         baseUrl: baseUrl,
-        items: pending,
+        items: batch,
         bearerToken: token,
         deviceId: deviceId,
       );
@@ -324,7 +363,7 @@ class SyncRepository {
           token = refreshed;
           pushRes = await _apiClient.pushBatch(
             baseUrl: baseUrl,
-            items: pending,
+            items: batch,
             bearerToken: token,
             deviceId: deviceId,
           );
@@ -335,9 +374,9 @@ class SyncRepository {
         return SyncRunSummary(
           success: false,
           authExpired: true,
-          syncedCount: 0,
+          syncedCount: syncedCount,
           pulledCount: 0,
-          pendingCount: totalPending,
+          pendingCount: await getPendingCount(businessId),
           conflictCount: await getOpenConflictCount(businessId),
           message:
               'Session expired. Please sign in again — all local data and queued changes are safe.',
@@ -346,7 +385,7 @@ class SyncRepository {
 
       if (pushRes.generalError != null) {
         await db.transaction((txn) async {
-          for (final item in pending) {
+          for (final item in batch) {
             final nextRetry = item.retryCount + 1;
             final nextAt = now.add(computeBackoffDuration(nextRetry)).toIso8601String();
             await txn.update(
@@ -364,97 +403,128 @@ class SyncRepository {
           }
         });
         pushError = pushRes.generalError;
-      } else {
-        await db.transaction((txn) async {
-          for (final id in pushRes.syncedIds) {
-            await txn.update(
-              'sync_queue',
-              {
-                'status': 'synced',
-                'last_error': null,
-                'next_retry_at': null,
-                'updated_at': nowIso,
-              },
-              where: 'id = ?',
-              whereArgs: [id],
-            );
-          }
-          for (final entry in pushRes.errorsById.entries) {
-            final item = pending.where((p) => p.id == entry.key).firstOrNull;
-            final nextRetry = (item?.retryCount ?? 0) + 1;
-            final nextAt = now.add(computeBackoffDuration(nextRetry)).toIso8601String();
-            await txn.update(
-              'sync_queue',
-              {
-                'status': 'failed',
-                'retry_count': nextRetry,
-                'last_error': entry.value,
-                'next_retry_at': nextAt,
-                'updated_at': nowIso,
-              },
-              where: 'id = ?',
-              whereArgs: [entry.key],
-            );
-          }
-        });
-        syncedCount = pushRes.syncedIds.length;
-        if (pushRes.errorsById.isNotEmpty) {
-          firstRecordError = pushRes.errorsById.values.first;
+        break;
+      }
+
+      final confirmedIds = pushRes.syncedIds.where(batchIds.contains).toList();
+      final batchErrors = pushRes.errorsById.entries
+          .where((entry) => batchIds.contains(entry.key))
+          .toList();
+      await db.transaction((txn) async {
+        for (final id in confirmedIds) {
+          await txn.update(
+            'sync_queue',
+            {
+              'status': 'synced',
+              'last_error': null,
+              'next_retry_at': null,
+              'updated_at': nowIso,
+            },
+            where: 'id = ?',
+            whereArgs: [id],
+          );
         }
+        for (final entry in batchErrors) {
+          final item = batch.where((p) => p.id == entry.key).firstOrNull;
+          final nextRetry = (item?.retryCount ?? 0) + 1;
+          final nextAt = now.add(computeBackoffDuration(nextRetry)).toIso8601String();
+          await txn.update(
+            'sync_queue',
+            {
+              'status': 'failed',
+              'retry_count': nextRetry,
+              'last_error': entry.value,
+              'next_retry_at': nextAt,
+              'updated_at': nowIso,
+            },
+            where: 'id = ?',
+            whereArgs: [entry.key],
+          );
+        }
+      });
+
+      syncedCount += confirmedIds.length;
+      if (firstRecordError == null && batchErrors.isNotEmpty) {
+        firstRecordError = batchErrors.first.value;
+      }
+
+      // Avoid infinite loops if the server confirmed zero items from a batch
+      // or returned partial failures without draining a full batch.
+      if (confirmedIds.isEmpty ||
+          batch.length < pushBatchSize ||
+          batchErrors.isNotEmpty) {
+        break;
       }
     }
 
-    // 2. Pull phase (incremental multi-device sync with single token-refresh retry)
+    // 2. Pull phase: bounded multi-page incremental pull (up to maxPullPagesPerRun)
+    //    with single token-refresh retry on 401/403.
     var pulledCount = 0;
     var conflictsCreated = 0;
     String? pullError;
     if (pushError == null) {
-      final sinceCursor = await getLastPullCursor(businessId);
-      var pullRes = await _apiClient.pullChanges(
-        baseUrl: baseUrl,
-        businessId: businessId,
-        sinceCursor: sinceCursor,
-        bearerToken: token,
-        deviceId: deviceId,
-      );
+      var sinceCursor = await getLastPullCursor(businessId);
+      var pullPages = 0;
 
-      if (pullRes.authExpired && _tokenProvider != null) {
-        final refreshed = await _resolveToken(null, forceRefresh: true);
-        if (refreshed != null && refreshed.isNotEmpty && refreshed != token) {
-          token = refreshed;
-          pullRes = await _apiClient.pullChanges(
-            baseUrl: baseUrl,
-            businessId: businessId,
-            sinceCursor: sinceCursor,
-            bearerToken: token,
-            deviceId: deviceId,
+      while (pullPages < maxPullPagesPerRun) {
+        pullPages++;
+        final previousCursor = sinceCursor;
+        var pullRes = await _apiClient.pullChanges(
+          baseUrl: baseUrl,
+          businessId: businessId,
+          sinceCursor: sinceCursor,
+          bearerToken: token,
+          deviceId: deviceId,
+        );
+
+        if (pullRes.authExpired && _tokenProvider != null) {
+          final refreshed = await _resolveToken(null, forceRefresh: true);
+          if (refreshed != null && refreshed.isNotEmpty && refreshed != token) {
+            token = refreshed;
+            pullRes = await _apiClient.pullChanges(
+              baseUrl: baseUrl,
+              businessId: businessId,
+              sinceCursor: sinceCursor,
+              bearerToken: token,
+              deviceId: deviceId,
+            );
+          }
+        }
+
+        if (pullRes.authExpired) {
+          return SyncRunSummary(
+            success: false,
+            authExpired: true,
+            syncedCount: syncedCount,
+            pulledCount: pulledCount,
+            pendingCount: await getPendingCount(businessId),
+            conflictCount: await getOpenConflictCount(businessId),
+            message:
+                'Session expired during sync. Please sign in again — local data is safe.',
           );
         }
-      }
 
-      if (pullRes.authExpired) {
-        return SyncRunSummary(
-          success: false,
-          authExpired: true,
-          syncedCount: syncedCount,
-          pulledCount: 0,
-          pendingCount: await getPendingCount(businessId),
-          conflictCount: await getOpenConflictCount(businessId),
-          message:
-              'Session expired during sync. Please sign in again — local data is safe.',
-        );
-      }
+        if (pullRes.generalError != null) {
+          pullError = pullRes.generalError;
+          break;
+        }
 
-      if (pullRes.generalError != null) {
-        pullError = pullRes.generalError;
-      } else {
         final applyResult = await applyRemoteChanges(
           businessId: businessId,
           changes: pullRes.changes,
           nextCursor: pullRes.nextCursor,
         );
-        pulledCount = applyResult.appliedCount;
-        conflictsCreated = applyResult.conflictsCreated;
+        pulledCount += applyResult.appliedCount;
+        conflictsCreated += applyResult.conflictsCreated;
+
+        final nextCursor = pullRes.nextCursor;
+        if (!pullRes.hasMore ||
+            nextCursor == null ||
+            nextCursor.isEmpty ||
+            nextCursor == previousCursor) {
+          break;
+        }
+        sinceCursor = nextCursor;
       }
     }
 
@@ -462,7 +532,6 @@ class SyncRepository {
     final openConflicts = await getOpenConflictCount(businessId);
     final hadProgress = syncedCount > 0 || pulledCount > 0;
     if (hadProgress || (pushError == null && pullError == null && remaining == 0)) {
-      await _prefs.setLastSyncedAt(nowIso);
       await db.rawInsert(
         '''
         INSERT INTO sync_state (business_id, last_push_at, device_id)
@@ -729,7 +798,7 @@ class SyncRepository {
     final db = await _dbHelper.database;
     final nowIso = DateTime.now().toIso8601String();
 
-    await db.transaction((txn) async {
+    final resolvedBizId = await db.transaction<String?>((txn) async {
       final rows = await txn.query(
         'sync_conflicts',
         where: 'id = ?',
@@ -738,7 +807,7 @@ class SyncRepository {
       );
       if (rows.isEmpty) throw StateError('Conflict record not found.');
       final conflict = SyncConflict.fromMap(rows.first);
-      if (conflict.status != 'open') return;
+      if (conflict.status != 'open') return null;
 
       final table = entityTableMap[conflict.entityType];
       if (table == null) throw StateError('Unsupported conflict entity type.');
@@ -807,7 +876,11 @@ class SyncRepository {
         where: 'id = ?',
         whereArgs: [conflictId],
       );
+      return conflict.businessId;
     });
+    if (resolution == 'keep_local' && resolvedBizId != null) {
+      _dbHelper.notifySyncCommitted(resolvedBizId);
+    }
   }
 
   Future<bool> _tableHasColumn(

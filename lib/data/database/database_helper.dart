@@ -627,6 +627,17 @@ class DatabaseHelper {
     return next;
   }
 
+  /// Optional post-commit hook invoked strictly after a SQLite transaction
+  /// that enqueued sync mutations has committed successfully.
+  void Function(String businessId)? onSyncCommitted;
+
+  /// Notifies the active sync listener that local mutations for [businessId]
+  /// were committed to `sync_queue`. Never call inside an uncommitted transaction.
+  void notifySyncCommitted(String businessId) {
+    if (businessId.isEmpty) return;
+    onSyncCommitted?.call(businessId);
+  }
+
   /// Queues a mutation for REST API cloud synchronization inside the same tx.
   Future<void> enqueueSync(
     DatabaseExecutor txn, {

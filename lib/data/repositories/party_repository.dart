@@ -67,6 +67,7 @@ class PartyRepository {
           payload: customer.toMap(),
         );
       });
+      _dbHelper.notifySyncCommitted(businessId);
       return customer;
     }
 
@@ -105,6 +106,7 @@ class PartyRepository {
         version: updated.version,
       );
     });
+    _dbHelper.notifySyncCommitted(businessId);
     return updated;
   }
 
@@ -152,6 +154,7 @@ class PartyRepository {
         payload: {'id': customerId},
       );
     });
+    _dbHelper.notifySyncCommitted(businessId);
   }
 
   Future<List<Supplier>> getSuppliers(String businessId, {String? query}) async {
@@ -210,6 +213,7 @@ class PartyRepository {
           payload: supplier.toMap(),
         );
       });
+      _dbHelper.notifySyncCommitted(businessId);
       return supplier;
     }
 
@@ -248,6 +252,7 @@ class PartyRepository {
         version: updated.version,
       );
     });
+    _dbHelper.notifySyncCommitted(businessId);
     return updated;
   }
 
@@ -298,6 +303,7 @@ class PartyRepository {
         payload: {'id': supplierId},
       );
     });
+    _dbHelper.notifySyncCommitted(businessId);
   }
 
   Future<int> _count(dynamic txn, String sql, List<Object?> args) async {
@@ -320,7 +326,7 @@ class PartyRepository {
     final db = await _dbHelper.database;
     final now = DateTime.now();
 
-    return db.transaction((txn) async {
+    final result = await db.transaction((txn) async {
       if (idempotencyKey != null && idempotencyKey.isNotEmpty) {
         final dup = await txn.query(
           'payments',
@@ -415,6 +421,8 @@ class PartyRepository {
       );
       return payment;
     });
+    _dbHelper.notifySyncCommitted(businessId);
+    return result;
   }
 
   /// Records a payment made to a supplier against accounts payable.
@@ -431,7 +439,7 @@ class PartyRepository {
     final db = await _dbHelper.database;
     final now = DateTime.now();
 
-    return db.transaction((txn) async {
+    final result = await db.transaction((txn) async {
       if (idempotencyKey != null && idempotencyKey.isNotEmpty) {
         final dup = await txn.query(
           'payments',
@@ -526,6 +534,8 @@ class PartyRepository {
       );
       return payment;
     });
+    _dbHelper.notifySyncCommitted(businessId);
+    return result;
   }
 
   Future<List<LedgerEntry>> getPartyLedger({

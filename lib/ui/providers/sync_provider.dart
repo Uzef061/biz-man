@@ -27,19 +27,41 @@ class SyncProvider extends ChangeNotifier {
     BackupRepository? backupRepository,
     PreferencesService? prefs,
     SecureTokenService? tokenService,
+    Duration? debounceDuration,
+    this._connectivityStream,
   })  : _repo = repository ?? SyncRepository(),
         _backupRepo = backupRepository ?? BackupRepository(),
         _prefs = prefs ?? PreferencesService.instance,
-        _tokenService = tokenService ?? SecureTokenService.instance;
+        _tokenService = tokenService ?? SecureTokenService.instance,
+        _debounceDuration = debounceDuration ?? defaultDebounceDuration;
+
+  static const Duration defaultDebounceDuration = Duration(seconds: 3);
 
   final SyncRepository _repo;
   final BackupRepository _backupRepo;
   final PreferencesService _prefs;
   final SecureTokenService _tokenService;
+  final Duration _debounceDuration;
+  final Stream<List<ConnectivityResult>>? _connectivityStream;
+
+  /// Optional callback invoked when a foreground sync applies remote changes
+  /// so UI providers can refresh without restarting the app.
+  void Function(String businessId, int pulledCount)? onRemoteChangesApplied;
 
   StreamSubscription<List<ConnectivityResult>>? _connSub;
+  Timer? _debounceTimer;
+  Timer? _retryTimer;
   String? _monitoredBusinessId;
+  String? _activeBusinessId;
   bool Function()? _isGuestProvider;
+  bool _hasSeenConnectivityEvent = false;
+  bool _disposed = false;
+
+  @visibleForTesting
+  bool get hasPendingDebounceTimer => _debounceTimer?.isActive ?? false;
+
+  @visibleForTesting
+  bool get hasPendingRetryTimer => _retryTimer?.isActive ?? false;
 
   int _pendingCount = 0;
   bool _isSyncing = false;
@@ -103,24 +125,94 @@ class SyncProvider extends ChangeNotifier {
     return SyncVisualState.idle;
   }
 
-  /// Watches connectivity transitions and silently retries pending sync items
-  /// (respecting exponential backoff) when the device returns online.
+  void _safeNotify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  void _cancelTimers() {
+    _debounceTimer?.cancel();
+    _debounceTimer = null;
+    _retryTimer?.cancel();
+    _retryTimer = null;
+  }
+
+  /// Pauses scheduled debounce and retry timers (e.g. when the app moves to
+  /// paused/detached lifecycle state) without clearing session state.
+  void pauseTimers() {
+    _cancelTimers();
+  }
+
+  bool _canAutoSync() =>
+      !_disposed &&
+      !_isGuestMode() &&
+      _cloudSyncEnabled &&
+      !_authExpired &&
+      hasConfiguredEndpoint;
+
+  /// Schedules a debounced automatic sync (default 3s) so rapid local writes
+  /// coalesce into one batch upload. Preserves manual Sync Now (`force: true`).
+  void scheduleDebouncedSync(String businessId, {Duration? delay}) {
+    if (!_canAutoSync()) return;
+    if (_activeBusinessId != null && _activeBusinessId != businessId) return;
+    _activeBusinessId = businessId;
+    final epoch = _loadEpoch;
+    _debounceTimer?.cancel();
+    _debounceTimer = Timer(delay ?? _debounceDuration, () {
+      _debounceTimer = null;
+      if (_disposed || epoch != _loadEpoch || !_canAutoSync() || _isSyncing) {
+        return;
+      }
+      unawaited(syncNow(businessId, force: false));
+    });
+  }
+
+  Future<void> _scheduleRetryTimerIfNeeded(String businessId, int epoch) async {
+    _retryTimer?.cancel();
+    _retryTimer = null;
+    if (_disposed || epoch != _loadEpoch || !_canAutoSync()) return;
+
+    final nextAt = await _repo.getEarliestNextRetryAt(businessId);
+    if (_disposed || epoch != _loadEpoch || nextAt == null || !_canAutoSync()) {
+      return;
+    }
+
+    final rawDelay = nextAt.difference(DateTime.now());
+    final delay = rawDelay <= Duration.zero
+        ? const Duration(milliseconds: 250)
+        : rawDelay;
+    _retryTimer = Timer(delay, () {
+      _retryTimer = null;
+      if (_disposed || epoch != _loadEpoch || !_canAutoSync() || _isSyncing) {
+        return;
+      }
+      unawaited(syncNow(businessId, force: false));
+    });
+  }
+
+  /// Watches connectivity transitions and triggers push/pull sync when coming
+  /// back online — even when there are zero pending local uploads.
   void startConnectivityMonitor(String businessId) {
     if (_monitoredBusinessId == businessId && _connSub != null) return;
     stopConnectivityMonitor();
     _monitoredBusinessId = businessId;
+    _activeBusinessId = businessId;
+    _hasSeenConnectivityEvent = false;
     try {
-      _connSub = Connectivity().onConnectivityChanged.listen((results) {
+      final stream = _connectivityStream ?? Connectivity().onConnectivityChanged;
+      _connSub = stream.listen((results) {
+        if (_disposed) return;
         final online = results.any((r) => r != ConnectivityResult.none);
+        final wasOffline = _isOffline;
+        final isFirstEvent = !_hasSeenConnectivityEvent;
+        _hasSeenConnectivityEvent = true;
         _isOffline = !online;
-        notifyListeners();
+        _safeNotify();
         if (online &&
-            !_isGuestMode() &&
-            _cloudSyncEnabled &&
+            (isFirstEvent || wasOffline || _pendingCount > 0) &&
             !_isSyncing &&
-            !_authExpired &&
-            hasConfiguredEndpoint &&
-            _pendingCount > 0) {
+            _canAutoSync()) {
           unawaited(syncNow(businessId, force: false));
         }
       });
@@ -133,19 +225,24 @@ class SyncProvider extends ChangeNotifier {
     _connSub?.cancel();
     _connSub = null;
     _monitoredBusinessId = null;
+    _hasSeenConnectivityEvent = false;
   }
 
   @override
   void dispose() {
+    _disposed = true;
+    _loadEpoch++;
     stopConnectivityMonitor();
+    _cancelTimers();
     super.dispose();
   }
 
   Future<void> refresh(String businessId) async {
+    _activeBusinessId = businessId;
     final epoch = ++_loadEpoch;
     final pending = await _repo.getPendingCount(businessId);
     final conflicts = await _repo.getOpenConflicts(businessId);
-    final lastSynced = await _prefs.getLastSyncedAt();
+    final lastSynced = await _repo.getLastSyncedAt(businessId);
     final lastBackup = await _repo.getLastBackupAt(businessId);
     final url = await _prefs.getSyncBaseUrl();
     final enabled = await _prefs.getCloudSyncEnabled();
@@ -156,7 +253,7 @@ class SyncProvider extends ChangeNotifier {
     } catch (_) {
       hasToken = false;
     }
-    if (epoch != _loadEpoch) return;
+    if (_disposed || epoch != _loadEpoch) return;
     _pendingCount = pending;
     _openConflicts = conflicts;
     _lastSyncedAt = lastSynced;
@@ -164,23 +261,30 @@ class SyncProvider extends ChangeNotifier {
     _baseUrl = url;
     _cloudSyncEnabled = enabled;
     _hasBearerToken = hasToken;
-    notifyListeners();
+    _safeNotify();
+    unawaited(_scheduleRetryTimerIfNeeded(businessId, epoch));
   }
 
   Future<void> setCloudSyncEnabled(bool enabled) async {
     _cloudSyncEnabled = enabled;
     await _prefs.setCloudSyncEnabled(enabled);
     if (!enabled) {
+      _cancelTimers();
       _lastMessage = 'Cloud Sync is turned off. All changes stay saved locally.';
     } else if (_lastMessage?.contains('turned off') == true) {
       _lastMessage = null;
     }
-    notifyListeners();
+    _safeNotify();
+    if (enabled && _activeBusinessId != null && !_disposed) {
+      unawaited(_scheduleRetryTimerIfNeeded(_activeBusinessId!, _loadEpoch));
+    }
   }
 
   void clear() {
     stopConnectivityMonitor();
+    _cancelTimers();
     _loadEpoch++;
+    _activeBusinessId = null;
     _pendingCount = 0;
     _isSyncing = false;
     _isBackingUp = false;
@@ -193,7 +297,7 @@ class SyncProvider extends ChangeNotifier {
     _lastBackupMessage = null;
     _openConflicts = [];
     _hasBearerToken = false;
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<void> setBaseUrl(String url, {bool allowLocalHttp = kDebugMode}) async {
@@ -209,20 +313,20 @@ class SyncProvider extends ChangeNotifier {
     }
     _baseUrl = trimmed;
     await _prefs.setSyncBaseUrl(_baseUrl);
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<void> saveBearerToken(String token) async {
     await _tokenService.saveSyncBearerToken(token);
     _hasBearerToken = token.trim().isNotEmpty;
     _authExpired = false;
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<void> clearBearerToken() async {
     await _tokenService.deleteSyncBearerToken();
     _hasBearerToken = false;
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<SyncRunSummary> syncNow(
@@ -230,6 +334,16 @@ class SyncProvider extends ChangeNotifier {
     String? bearerToken,
     bool force = true,
   }) async {
+    if (_disposed) {
+      return const SyncRunSummary(
+        success: false,
+        syncedCount: 0,
+        pulledCount: 0,
+        pendingCount: 0,
+        conflictCount: 0,
+        message: 'Synchronization cancelled.',
+      );
+    }
     if (_isSyncing) {
       return SyncRunSummary(
         success: false,
@@ -240,8 +354,15 @@ class SyncProvider extends ChangeNotifier {
         message: 'Synchronization is already in progress.',
       );
     }
+
+    // Cancel any queued debounce since a sync is starting immediately.
+    _debounceTimer?.cancel();
+    _debounceTimer = null;
+
+    _activeBusinessId ??= businessId;
+    final epoch = _loadEpoch;
     _isSyncing = true;
-    notifyListeners();
+    _safeNotify();
     try {
       final summary = await _repo.syncNow(
         businessId,
@@ -249,16 +370,35 @@ class SyncProvider extends ChangeNotifier {
         force: force,
         isGuest: _isGuestMode(),
       );
+      // Epoch / account-switch guard: never let a stale run overwrite a new session.
+      if (_disposed ||
+          epoch != _loadEpoch ||
+          (_activeBusinessId != null && _activeBusinessId != businessId)) {
+        return summary;
+      }
+      final lastSynced = await _repo.getLastSyncedAt(businessId);
+      final conflicts = await _repo.getOpenConflicts(businessId);
+      if (_disposed ||
+          epoch != _loadEpoch ||
+          (_activeBusinessId != null && _activeBusinessId != businessId)) {
+        return summary;
+      }
       _pendingCount = summary.pendingCount;
       _lastMessage = summary.message;
       _isOffline = summary.offline;
       _authExpired = summary.authExpired;
-      _lastSyncedAt = await _prefs.getLastSyncedAt();
-      _openConflicts = await _repo.getOpenConflicts(businessId);
+      _lastSyncedAt = lastSynced;
+      _openConflicts = conflicts;
+      if (summary.pulledCount > 0) {
+        onRemoteChangesApplied?.call(businessId, summary.pulledCount);
+      }
+      unawaited(_scheduleRetryTimerIfNeeded(businessId, epoch));
       return summary;
     } finally {
-      _isSyncing = false;
-      notifyListeners();
+      if (!_disposed && epoch == _loadEpoch) {
+        _isSyncing = false;
+        _safeNotify();
+      }
     }
   }
 
@@ -267,9 +407,10 @@ class SyncProvider extends ChangeNotifier {
     String ownerUid = '',
     String? bearerToken,
   }) async {
+    final epoch = _loadEpoch;
     _isBackingUp = true;
     _lastBackupMessage = null;
-    notifyListeners();
+    _safeNotify();
     try {
       final result = await _backupRepo.uploadBackupToCloud(
         businessId,
@@ -277,6 +418,7 @@ class SyncProvider extends ChangeNotifier {
         bearerToken: bearerToken,
         isGuest: _isGuestMode(),
       );
+      if (_disposed || epoch != _loadEpoch) return result;
       _lastBackupMessage = result.message;
       _authExpired = result.authExpired;
       if (result.success) {
@@ -284,8 +426,10 @@ class SyncProvider extends ChangeNotifier {
       }
       return result;
     } finally {
-      _isBackingUp = false;
-      notifyListeners();
+      if (!_disposed && epoch == _loadEpoch) {
+        _isBackingUp = false;
+        _safeNotify();
+      }
     }
   }
 
@@ -294,9 +438,10 @@ class SyncProvider extends ChangeNotifier {
     bool allowOverwriteNewerLocal = false,
     String? bearerToken,
   }) async {
+    final epoch = _loadEpoch;
     _isRestoring = true;
     _lastBackupMessage = null;
-    notifyListeners();
+    _safeNotify();
     try {
       final result = await _backupRepo.restoreLatestFromCloud(
         businessId,
@@ -304,6 +449,7 @@ class SyncProvider extends ChangeNotifier {
         bearerToken: bearerToken,
         isGuest: _isGuestMode(),
       );
+      if (_disposed || epoch != _loadEpoch) return result;
       _lastBackupMessage = result.message;
       _authExpired = result.authExpired;
       if (result.success) {
@@ -311,8 +457,10 @@ class SyncProvider extends ChangeNotifier {
       }
       return result;
     } finally {
-      _isRestoring = false;
-      notifyListeners();
+      if (!_disposed && epoch == _loadEpoch) {
+        _isRestoring = false;
+        _safeNotify();
+      }
     }
   }
 
@@ -321,12 +469,14 @@ class SyncProvider extends ChangeNotifier {
     required String conflictId,
     required String resolution, // keep_local | accept_remote
   }) async {
+    final epoch = _loadEpoch;
     await _repo.resolveConflict(
       conflictId: conflictId,
       resolution: resolution,
     );
+    if (_disposed || epoch != _loadEpoch) return;
     _openConflicts = await _repo.getOpenConflicts(businessId);
     _pendingCount = await _repo.getPendingCount(businessId);
-    notifyListeners();
+    _safeNotify();
   }
 }

@@ -194,7 +194,7 @@ class TransactionRepository {
     final db = await _dbHelper.database;
     final now = DateTime.now();
 
-    return db.transaction((txn) async {
+    final result = await db.transaction((txn) async {
       // Guard against accidental duplicate invoice creation
       if (idempotencyKey != null && idempotencyKey.isNotEmpty) {
         final dup = await txn.query(
@@ -484,6 +484,8 @@ class TransactionRepository {
 
       return sale;
     });
+    _dbHelper.notifySyncCommitted(businessId);
+    return result;
   }
 
   /// Records a bulk purchase atomically with Weighted Average Cost recalculation.
@@ -508,7 +510,7 @@ class TransactionRepository {
     final db = await _dbHelper.database;
     final now = DateTime.now();
 
-    return db.transaction((txn) async {
+    final result = await db.transaction((txn) async {
       if (idempotencyKey != null && idempotencyKey.isNotEmpty) {
         final dup = await txn.query(
           'purchases',
@@ -755,6 +757,8 @@ class TransactionRepository {
 
       return purchase;
     });
+    _dbHelper.notifySyncCommitted(businessId);
+    return result;
   }
 
   /// Records a separate linked Sales Return / Credit Note without deleting
@@ -775,7 +779,7 @@ class TransactionRepository {
     final now = DateTime.now();
     final date = returnDate ?? now;
 
-    return db.transaction((txn) async {
+    final result = await db.transaction((txn) async {
       if (idempotencyKey != null && idempotencyKey.isNotEmpty) {
         final dup = await txn.query(
           'sales_returns',
@@ -1160,6 +1164,8 @@ class TransactionRepository {
 
       return record;
     });
+    _dbHelper.notifySyncCommitted(businessId);
+    return result;
   }
 
   /// Records a separate linked Purchase Return / Debit Note.
@@ -1179,7 +1185,7 @@ class TransactionRepository {
     final now = DateTime.now();
     final date = returnDate ?? now;
 
-    return db.transaction((txn) async {
+    final result = await db.transaction((txn) async {
       if (idempotencyKey != null && idempotencyKey.isNotEmpty) {
         final dup = await txn.query(
           'purchase_returns',
@@ -1472,6 +1478,8 @@ class TransactionRepository {
 
       return record;
     });
+    _dbHelper.notifySyncCommitted(businessId);
+    return result;
   }
 
   Future<Expense> recordExpense({
@@ -1487,7 +1495,7 @@ class TransactionRepository {
     final db = await _dbHelper.database;
     final now = DateTime.now();
 
-    return db.transaction((txn) async {
+    final result = await db.transaction((txn) async {
       if (idempotencyKey != null && idempotencyKey.isNotEmpty) {
         final dup = await txn.query(
           'expenses',
@@ -1566,6 +1574,8 @@ class TransactionRepository {
       );
       return expense;
     });
+    _dbHelper.notifySyncCommitted(businessId);
+    return result;
   }
 
   /// Edits safe metadata on an existing (non-voided) expense while preserving
@@ -1583,7 +1593,7 @@ class TransactionRepository {
     final db = await _dbHelper.database;
     final now = DateTime.now();
 
-    return db.transaction((txn) async {
+    final result = await db.transaction((txn) async {
       final rows = await txn.query(
         'expenses',
         where: 'id = ? AND business_id = ?',
@@ -1644,6 +1654,8 @@ class TransactionRepository {
       );
       return updated;
     });
+    _dbHelper.notifySyncCommitted(businessId);
+    return result;
   }
 
   /// Voids a posted expense using an accounting-safe reversal entry.
@@ -1657,7 +1669,7 @@ class TransactionRepository {
     final db = await _dbHelper.database;
     final now = DateTime.now();
 
-    return db.transaction((txn) async {
+    final result = await db.transaction((txn) async {
       if (idempotencyKey != null && idempotencyKey.isNotEmpty) {
         final dup = await txn.query(
           'payments',
@@ -1762,6 +1774,8 @@ class TransactionRepository {
       );
       return updated;
     });
+    _dbHelper.notifySyncCommitted(businessId);
+    return result;
   }
 
   /// Cash ↔ Bank transfer, Investing (fixed assets), or Financing (loan/capital/drawings).
@@ -1784,7 +1798,7 @@ class TransactionRepository {
     final db = await _dbHelper.database;
     final now = DateTime.now();
 
-    return db.transaction((txn) async {
+    final result = await db.transaction((txn) async {
       if (idempotencyKey != null && idempotencyKey.isNotEmpty) {
         final dup = await txn.query(
           'payments',
@@ -1846,6 +1860,8 @@ class TransactionRepository {
       );
       return record;
     });
+    _dbHelper.notifySyncCommitted(businessId);
+    return result;
   }
 
   // Queries

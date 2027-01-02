@@ -132,6 +132,7 @@ class BusinessRepository {
       );
     });
 
+    _dbHelper.notifySyncCommitted(id);
     return profile;
   }
 
@@ -159,6 +160,7 @@ class BusinessRepository {
         version: updated.version,
       );
     });
+    _dbHelper.notifySyncCommitted(updated.id);
     return updated;
   }
 

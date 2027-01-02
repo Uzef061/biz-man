@@ -183,6 +183,7 @@ class AccountingRepository {
         );
       }
     });
+    _dbHelper.notifySyncCommitted(businessId);
   }
 
   Future<List<TrialBalanceRow>> getTrialBalance(

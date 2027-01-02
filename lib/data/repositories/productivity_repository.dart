@@ -22,30 +22,63 @@ class ProductivityRepository {
 
   Future<ReminderItem> saveReminder(ReminderItem item, {bool isNew = true}) async {
     final db = await _dbHelper.database;
-    if (isNew) {
-      await db.insert('reminders', item.toMap());
-    } else {
-      await db.update(
-        'reminders',
-        item.toMap(),
-        where: 'id = ?',
-        whereArgs: [item.id],
+    await db.transaction((txn) async {
+      if (isNew) {
+        await txn.insert('reminders', item.toMap());
+      } else {
+        await txn.update(
+          'reminders',
+          item.toMap(),
+          where: 'id = ?',
+          whereArgs: [item.id],
+        );
+      }
+      await _dbHelper.enqueueSync(
+        txn,
+        businessId: item.businessId,
+        entityType: 'reminder',
+        entityId: item.id,
+        operation: isNew ? 'insert' : 'update',
+        payload: item.toMap(),
       );
-    }
+    });
+    _dbHelper.notifySyncCommitted(item.businessId);
     return item;
   }
 
   Future<void> toggleReminderCompleted(String id, bool completed) async {
     final db = await _dbHelper.database;
-    await db.update(
-      'reminders',
-      {
-        'is_completed': completed ? 1 : 0,
-        'updated_at': DateTime.now().toIso8601String(),
-      },
-      where: 'id = ?',
-      whereArgs: [id],
-    );
+    final bizId = await db.transaction<String?>((txn) async {
+      final nowIso = DateTime.now().toIso8601String();
+      await txn.update(
+        'reminders',
+        {
+          'is_completed': completed ? 1 : 0,
+          'updated_at': nowIso,
+        },
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+      final rows = await txn.query(
+        'reminders',
+        where: 'id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      if (rows.isEmpty) return null;
+      final row = Map<String, dynamic>.from(rows.first);
+      final businessId = row['business_id'] as String;
+      await _dbHelper.enqueueSync(
+        txn,
+        businessId: businessId,
+        entityType: 'reminder',
+        entityId: id,
+        operation: 'update',
+        payload: row,
+      );
+      return businessId;
+    });
+    if (bizId != null) _dbHelper.notifySyncCommitted(bizId);
   }
 
   /// Marks a reminder completed inside a transaction, preserves the completed
@@ -55,7 +88,7 @@ class ProductivityRepository {
     final db = await _dbHelper.database;
     final now = DateTime.now();
 
-    return db.transaction((txn) async {
+    final next = await db.transaction<ReminderItem?>((txn) async {
       await txn.update(
         'reminders',
         {
@@ -65,6 +98,22 @@ class ProductivityRepository {
         where: 'id = ?',
         whereArgs: [item.id],
       );
+      final completedRows = await txn.query(
+        'reminders',
+        where: 'id = ?',
+        whereArgs: [item.id],
+        limit: 1,
+      );
+      if (completedRows.isNotEmpty) {
+        await _dbHelper.enqueueSync(
+          txn,
+          businessId: item.businessId,
+          entityType: 'reminder',
+          entityId: item.id,
+          operation: 'update',
+          payload: Map<String, dynamic>.from(completedRows.first),
+        );
+      }
 
       if (!item.isRepeating) return null;
 
@@ -81,7 +130,7 @@ class ProductivityRepository {
       );
       if (existing.isNotEmpty) return null;
 
-      final next = ReminderItem(
+      final nextItem = ReminderItem(
         id: IdGenerator.newId(),
         businessId: item.businessId,
         title: item.title,
@@ -96,27 +145,79 @@ class ProductivityRepository {
         createdAt: now,
         updatedAt: now,
       );
-      await txn.insert('reminders', next.toMap());
-      return next;
+      await txn.insert('reminders', nextItem.toMap());
+      await _dbHelper.enqueueSync(
+        txn,
+        businessId: nextItem.businessId,
+        entityType: 'reminder',
+        entityId: nextItem.id,
+        operation: 'insert',
+        payload: nextItem.toMap(),
+      );
+      return nextItem;
     });
+    _dbHelper.notifySyncCommitted(item.businessId);
+    return next;
   }
 
   Future<void> postponeReminder(String id, DateTime newDueAt) async {
     final db = await _dbHelper.database;
-    await db.update(
-      'reminders',
-      {
-        'due_at': newDueAt.toIso8601String(),
-        'updated_at': DateTime.now().toIso8601String(),
-      },
-      where: 'id = ?',
-      whereArgs: [id],
-    );
+    final bizId = await db.transaction<String?>((txn) async {
+      await txn.update(
+        'reminders',
+        {
+          'due_at': newDueAt.toIso8601String(),
+          'updated_at': DateTime.now().toIso8601String(),
+        },
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+      final rows = await txn.query(
+        'reminders',
+        where: 'id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      if (rows.isEmpty) return null;
+      final row = Map<String, dynamic>.from(rows.first);
+      final businessId = row['business_id'] as String;
+      await _dbHelper.enqueueSync(
+        txn,
+        businessId: businessId,
+        entityType: 'reminder',
+        entityId: id,
+        operation: 'update',
+        payload: row,
+      );
+      return businessId;
+    });
+    if (bizId != null) _dbHelper.notifySyncCommitted(bizId);
   }
 
   Future<void> deleteReminder(String id) async {
     final db = await _dbHelper.database;
-    await db.delete('reminders', where: 'id = ?', whereArgs: [id]);
+    final bizId = await db.transaction<String?>((txn) async {
+      final rows = await txn.query(
+        'reminders',
+        columns: ['business_id'],
+        where: 'id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      if (rows.isEmpty) return null;
+      final businessId = rows.first['business_id'] as String;
+      await txn.delete('reminders', where: 'id = ?', whereArgs: [id]);
+      await _dbHelper.enqueueSync(
+        txn,
+        businessId: businessId,
+        entityType: 'reminder',
+        entityId: id,
+        operation: 'delete',
+        payload: {'id': id},
+      );
+      return businessId;
+    });
+    if (bizId != null) _dbHelper.notifySyncCommitted(bizId);
   }
 
   // Notes
@@ -139,17 +240,49 @@ class ProductivityRepository {
 
   Future<NoteItem> saveNote(NoteItem note, {bool isNew = true}) async {
     final db = await _dbHelper.database;
-    if (isNew) {
-      await db.insert('notes', note.toMap());
-    } else {
-      await db.update('notes', note.toMap(), where: 'id = ?', whereArgs: [note.id]);
-    }
+    await db.transaction((txn) async {
+      if (isNew) {
+        await txn.insert('notes', note.toMap());
+      } else {
+        await txn.update('notes', note.toMap(), where: 'id = ?', whereArgs: [note.id]);
+      }
+      await _dbHelper.enqueueSync(
+        txn,
+        businessId: note.businessId,
+        entityType: 'note',
+        entityId: note.id,
+        operation: isNew ? 'insert' : 'update',
+        payload: note.toMap(),
+      );
+    });
+    _dbHelper.notifySyncCommitted(note.businessId);
     return note;
   }
 
   Future<void> deleteNote(String id) async {
     final db = await _dbHelper.database;
-    await db.delete('notes', where: 'id = ?', whereArgs: [id]);
+    final bizId = await db.transaction<String?>((txn) async {
+      final rows = await txn.query(
+        'notes',
+        columns: ['business_id'],
+        where: 'id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      if (rows.isEmpty) return null;
+      final businessId = rows.first['business_id'] as String;
+      await txn.delete('notes', where: 'id = ?', whereArgs: [id]);
+      await _dbHelper.enqueueSync(
+        txn,
+        businessId: businessId,
+        entityType: 'note',
+        entityId: id,
+        operation: 'delete',
+        payload: {'id': id},
+      );
+      return businessId;
+    });
+    if (bizId != null) _dbHelper.notifySyncCommitted(bizId);
   }
 
   // Daily Tasks
@@ -174,23 +307,76 @@ class ProductivityRepository {
       taskDate: now,
       createdAt: now,
     );
-    await db.insert('tasks', task.toMap());
+    await db.transaction((txn) async {
+      await txn.insert('tasks', task.toMap());
+      await _dbHelper.enqueueSync(
+        txn,
+        businessId: businessId,
+        entityType: 'task',
+        entityId: task.id,
+        operation: 'insert',
+        payload: task.toMap(),
+      );
+    });
+    _dbHelper.notifySyncCommitted(businessId);
     return task;
   }
 
   Future<void> toggleTask(String id, bool completed) async {
     final db = await _dbHelper.database;
-    await db.update(
-      'tasks',
-      {'is_completed': completed ? 1 : 0},
-      where: 'id = ?',
-      whereArgs: [id],
-    );
+    final bizId = await db.transaction<String?>((txn) async {
+      await txn.update(
+        'tasks',
+        {'is_completed': completed ? 1 : 0},
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+      final rows = await txn.query(
+        'tasks',
+        where: 'id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      if (rows.isEmpty) return null;
+      final row = Map<String, dynamic>.from(rows.first);
+      final businessId = row['business_id'] as String;
+      await _dbHelper.enqueueSync(
+        txn,
+        businessId: businessId,
+        entityType: 'task',
+        entityId: id,
+        operation: 'update',
+        payload: row,
+      );
+      return businessId;
+    });
+    if (bizId != null) _dbHelper.notifySyncCommitted(bizId);
   }
 
   Future<void> deleteTask(String id) async {
     final db = await _dbHelper.database;
-    await db.delete('tasks', where: 'id = ?', whereArgs: [id]);
+    final bizId = await db.transaction<String?>((txn) async {
+      final rows = await txn.query(
+        'tasks',
+        columns: ['business_id'],
+        where: 'id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      if (rows.isEmpty) return null;
+      final businessId = rows.first['business_id'] as String;
+      await txn.delete('tasks', where: 'id = ?', whereArgs: [id]);
+      await _dbHelper.enqueueSync(
+        txn,
+        businessId: businessId,
+        entityType: 'task',
+        entityId: id,
+        operation: 'delete',
+        payload: {'id': id},
+      );
+      return businessId;
+    });
+    if (bizId != null) _dbHelper.notifySyncCommitted(bizId);
   }
 
   // Notifications
